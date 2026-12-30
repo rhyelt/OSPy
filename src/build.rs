@@ -2,7 +2,7 @@
 //! and disk image.
 
 use crate::error::{Error, Result};
-use crate::{compile, elf, project};
+use crate::{compile, elf, font, project};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -14,9 +14,9 @@ macro_rules! runtime {
 }
 /// The kernel sources are baked into the compiler.
 const RUNTIME: &[(&str, &str)] = runtime![
-    "runtime.h", "x86_io.h", "core.c", "mem.c", "data.c", "input.c", "time.c", "tasks.c", "exec.c",
+    "runtime.h", "x86_io.h", "core.c", "mem.c", "data.c", "input.c", "time.c", "tasks.c", "exec.c", "gen.c",
     "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c",
-    "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S"
+    "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S", "arm32_boot.S", "riscv32_boot.S"
 ];
 
 const X86_64: &[&str] = &["--target=x86_64-unknown-none-elf", "-mno-red-zone"];
@@ -119,7 +119,8 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     let root = folder
         .canonicalize()
         .map_err(|e| Box::new(Error::plain(&folder.display().to_string(), "FileNotFoundError", e.to_string())))?;
-    let p = project::load(&root)?;
+    let mut p = project::load(&root)?;
+    compile::rewrite(&mut p.modules);
     let (arch, on_disk) = compile::settings(&p, std::env::consts::ARCH, bits)?;
     let c = compile::compile(&p)?;
 
@@ -141,9 +142,18 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
         "x86-64" => vec!["x86_boot.S", "x86.c"],
         "x86" => vec!["x86_32_boot.S", "x86.c", "int64.c"],
         "aarch64" => vec!["arm_boot.S", "arm.c"],
+        "arm" => vec!["arm32_boot.S", "arm.c", "int64.c"],
+        "riscv32" => vec!["riscv32_boot.S", "riscv.c", "int64.c"],
         _ => vec!["riscv_boot.S", "riscv.c"],
     };
-    units.extend(["core.c", "mem.c", "data.c", "exec.c"]);
+    units.extend(["core.c", "mem.c", "data.c", "exec.c", "gen.c"]);
+    // Without the font a UEFI screen would stay blank, so such an ISO boots through BIOS only.
+    let font = x86.then(font::load).flatten();
+    if x86 {
+        let rows: Vec<String> = font.unwrap_or([[0; 16]; 95]).iter().map(|g| format!("{{{}}}", g.map(|b| b.to_string()).join(","))).collect();
+        write(&work.join("font.c"), format!("const unsigned char py_font[95][16] = {{{}}};\n", rows.join(",")))?;
+        units.push("font.c");
+    }
     // Without a filesystem type, the folder's files live in memory.
     units.push(if on_disk { "filesys.c" } else { "ramfs.c" });
     if c.uses.contains("input") {
@@ -181,6 +191,8 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
         "x86-64" => X86_64,
         "x86" => X86_32,
         "aarch64" => &["--target=aarch64-unknown-none-elf", "-mstrict-align"],
+        "arm" => &["--target=armv7a-none-eabi", "-mcpu=cortex-a15", "-marm", "-mfloat-abi=hard", "-mfpu=vfpv3", "-mno-unaligned-access"],
+        "riscv32" => &["--target=riscv32-unknown-none-elf", "-march=rv32gc", "-mabi=ilp32d", "-mcmodel=medany", "-mno-relax"],
         _ => &["--target=riscv64-unknown-none-elf", "-march=rv64gc", "-mabi=lp64d", "-mcmodel=medany", "-mno-relax"],
     };
     let cache = cache_dir();
@@ -199,8 +211,9 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     }
 
     let base = match arch.as_str() {
-        "x86-64" | "x86" => "1M",
-        "aarch64" => "0x40200000",
+        // UEFI firmware keeps memory around 8 MiB for itself, so the kernel starts above it.
+        "x86-64" | "x86" => "9M",
+        "aarch64" | "arm" => "0x40200000",
         _ => "0x80000000",
     };
     let mut script = format!("ENTRY(_start)\nSECTIONS {{\n  . = {base};\n  .boot : {{ KEEP(*(.multiboot)) }}\n");
@@ -212,7 +225,7 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
         "  .text : {{ *(.text*) }}\n  .rodata : {{ *(.rodata* .srodata*) }}\n  . = ALIGN(4096);\n  _roots_start = .;\n  .data : {{ *(.data* .sdata*) }}\n  \
          . = ALIGN(16);\n  _bss_start = .;\n  .bss : {{ *(.sbss* .bss*) *(COMMON) . = ALIGN(16); }}\n  _bss_end = .;\n  _roots_end = .;\n  \
          . = ALIGN(4096);\n  .prog (NOLOAD) : {{ _prog_start = .; . += {total}; _prog_end = .; }}\n  .heap (NOLOAD) : {{ *(.pagetables) *(.heap) }}\n  \
-         . = ALIGN(4096);\n  _ramfs = .;\n  .ramfs : {{ KEEP(*(.ramfs)) }}\n}}\n"
+         . = ALIGN(4096);\n  _ramfs = .;\n  .ramfs : {{ KEEP(*(.ramfs)) }}\n  /DISCARD/ : {{ *(.ARM.exidx*) }}\n}}\n"
     ));
     write(&work.join("link.ld"), script)?;
     let kernel = if x86 { work.join("iso/boot/kernel.elf") } else { out.join(format!("{name}.elf")) };
@@ -261,16 +274,18 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
 
     if !x86 {
         let elf = kernel.display();
-        let qemu = if arch == "aarch64" {
-            format!("qemu-system-aarch64 -M virt -cpu cortex-a57 -nographic -kernel {elf}")
-        } else {
-            format!("qemu-system-riscv64 -M virt -bios none -nographic -kernel {elf}")
+        let machine = match arch.as_str() {
+            "aarch64" => "aarch64 -M virt -cpu cortex-a57",
+            "arm" => "arm -M virt -cpu cortex-a15",
+            "riscv32" => "riscv32 -M virt -bios none",
+            _ => "riscv64 -M virt -bios none",
         };
+        let qemu = format!("qemu-system-{machine} -nographic -kernel {elf}");
         return Ok(format!("Built {elf} ({arch})\n{summary}\nRun:  {qemu}"));
     }
 
     let iso = out.join(format!("{name}.iso"));
-    make_iso(&work, cache.as_deref(), &image, &iso)?;
+    make_iso(&work, cache.as_deref(), &image, &iso, font.is_some())?;
 
     let mut report = format!("Built {} ({arch})\n{summary}", iso.display());
     let mut qemu = format!("qemu-system-x86_64 -cdrom {}", iso.display());
@@ -290,17 +305,21 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
 
 /// The bootable CD. GRUB's part never changes, so it is made once around an
 /// empty space and each kernel is written straight into that space.
-fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path) -> Result<()> {
-    const MENU: &str = "set timeout=0\nset default=0\nmenuentry \"ospy\" {\n  set gfxpayload=text\n  multiboot2 /boot/kernel.elf\n  boot\n}\n";
+fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path, has_font: bool) -> Result<()> {
+    // BIOS starts in text mode; UEFI has none, so it is asked for a picture screen.
+    const MENU: &str = "set timeout=0\nset default=0\nmenuentry \"ospy\" {\n  if [ \"$grub_platform\" = \"efi\" ]; then\n    insmod all_video\n    \
+        set gfxpayload=1280x800x32,1024x768x32,auto\n  else\n    set gfxpayload=text\n  fi\n  multiboot2 /boot/kernel.elf\n  boot\n}\n";
     const MARK: &[u8] = b"ospy: the kernel is written here";
     // Fedora and others call it grub2-mkrescue.
     let mkrescue = if program_path("grub-mkrescue").is_some() { "grub-mkrescue" } else { "grub2-mkrescue" };
-    // The kernel boots through BIOS only; leaving out the EFI files makes the CD 7 times smaller.
-    let bios = ["/usr/lib/grub/i386-pc", "/usr/share/grub2/i386-pc", "/usr/lib/grub2/i386-pc"].into_iter().find(|d| Path::new(d).is_dir());
+    let platform = |name: &str| ["/usr/lib/grub", "/usr/share/grub2", "/usr/lib/grub2"].iter().map(|d| Path::new(d).join(name)).find(|d| d.is_dir());
+    // UEFI boot needs GRUB's EFI files, mtools and the font. Without them, only BIOS files go on the CD.
+    let efi = has_font && platform("x86_64-efi").is_some() && program_path("mformat").is_some();
+    let only = platform("i386-pc").filter(|_| !efi);
     let space = kernel.len().next_power_of_two().max(64 * 1024);
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (MENU, bios, space, 2).hash(&mut h);
+    (MENU, &only, efi, space, 3).hash(&mut h);
     stamp(mkrescue, &mut h);
     let template = cache.unwrap_or(work).join(format!("{:016x}.iso", h.finish()));
     if !template.is_file() {
@@ -311,12 +330,12 @@ fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path) -> Res
         // Through a temporary name, so another build never sees half a file.
         let tmp = template.with_extension(format!("{}", std::process::id()));
         let mut command = Command::new(mkrescue);
-        if let Some(bios) = bios {
-            command.args(["-d", bios]);
+        if let Some(only) = &only {
+            command.arg("-d").arg(only);
         }
         // Only what the one menu entry needs.
         command
-            .args(["--install-modules=multiboot2 normal part_acorn part_amiga part_apple part_bsd part_dfly part_dvh part_gpt part_msdos part_plan part_sun part_sunpc", "--locales=", "--fonts=", "--themes=", "-o"])
+            .args(["--install-modules=multiboot2 normal part_acorn part_amiga part_apple part_bsd part_dfly part_dvh part_gpt part_msdos part_plan part_sun part_sunpc all_video test", "--locales=", "--fonts=", "--themes=", "-o"])
             .arg(&tmp)
             .arg(work.join("iso"));
         run(&mut command)?;
@@ -350,7 +369,7 @@ fn programs(work: &Path, kernel: &Path, slots: &[(u64, u64)], id: u32) -> Result
     write(&work.join("symbols.ld"), provide)?;
     parallel(slots.len(), |i| {
         let script = format!(
-            "INCLUDE symbols.ld\nSECTIONS {{\n  . = 0x{:x};\n  .prog : {{ KEEP(*(.entry)) *(.text*) *(.rodata*) *(.data*) *(.bss*) *(COMMON) }}\n}}\n",
+            "INCLUDE symbols.ld\nSECTIONS {{\n  . = 0x{:x};\n  .prog : {{ KEEP(*(.entry)) *(.text*) *(.rodata*) *(.data*) *(.bss*) *(COMMON) }}\n  /DISCARD/ : {{ *(.ARM.exidx*) }}\n}}\n",
             start + slots[i].0
         );
         write(&work.join(format!("prog{i}.ld")), script)?;

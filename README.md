@@ -21,13 +21,15 @@ The ISO goes to `<folder>-build/` next to the project; the build prints the QEMU
   With it, they are on a disk image, which the VM needs attached.
 - Hidden files and folders, `__pycache__`, `node_modules`, `target` and `*-build` are left out.
 
-Needs: `clang`, `ld.lld`, `grub-mkrescue`, `xorriso`, and `mtools` (for `kernel.filesys.type`).
+Needs: `clang`, `ld.lld`, `grub-mkrescue`, `xorriso`, and `mtools` (for UEFI boot and `kernel.filesys.type`). UEFI boot also needs GRUB's `x86_64-efi` files; without them the ISO boots through BIOS only.
 
 ## Language
 - `int` (64-bit), `float`, `bool`, `str`, `list`, `dict`, `set`, tuples and unpacking.
-- Functions with default and keyword arguments, `lambda`, and functions passed as values.
-- Classes with single inheritance, `super()` and `isinstance()`.
-- `None` for objects (`Optional[Node]`, `Node | None`), with `is None` and `is not None`: linked lists and trees work.
+- Functions with default and keyword arguments, `*args`, `lambda`, and functions passed as values.
+- Functions inside functions, closures, `nonlocal` and decorators.
+- Generators: `yield`, `yield from` and `next()`.
+- Classes with single and multiple inheritance, `super()` and `isinstance()`.
+- `None` for any type (`Optional[int]`, `str | None`, or just assigning it). Using a `None` value raises `TypeError`.
 - f-strings (`{x:.2f}`, `{x:>8}`, `{x:03}`, `{x:,}`), list, set and dict comprehensions, slicing.
 - `try`/`except`/`finally`, `raise`, `assert`, `with`.
 - Imports across files and folders.
@@ -39,13 +41,12 @@ Types are inferred; a variable or parameter keeps one type. Memory is garbage co
 See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 
 ## Limits
-- Only objects of your classes can also be `None`, not numbers, strings or containers. An object attribute that was never set reads as `None`.
-- No nested `def`, decorators, generators, `*args` or multiple inheritance.
-- A `lambda` copies the local variables it uses when it is created.
-- `map()`, `filter()`, `zip()` and `dict.items()` give lists or work only as loop sources, not lazy iterators.
-- A list that mixes subclasses through `append` needs a hint: `shapes: list[Shape] = []`.
-- Floats print with up to 15 significant digits, so the last digits can differ from CPython.
-- x86 boots in BIOS mode only. `--32bit` is for x86; `aarch64` and `riscv64` are 64-bit only.
+- No `**kwargs` or decorators on methods. `*args` is a list, and a function that has it is called directly, not through a variable.
+- A function inside a function takes plain parameters only. A generator cannot `return` a value or receive one with `send()`.
+- `map()`, `filter()`, `zip()`, `enumerate()` and generator expressions are lazy when assigned to a name or returned; written straight into another call they are built as lists. `dict.items()` is a list, not a view.
+- A `lambda` made inside a comprehension keeps that round's value.
+- UEFI boot needs about 192 MB of RAM and reads keys from a PS/2 keyboard or the serial port, so a USB keyboard works only where the firmware passes it on as PS/2.
+- `kernel.gui`, `sound`, `http`, `mouse` and `fat32` disks are x86 only.
 
 ## License
 MIT, see [LICENSE](LICENSE).

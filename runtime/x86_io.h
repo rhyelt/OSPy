@@ -25,3 +25,9 @@ static inline u32 pci_find(u16 vendor, u16 device) {
     return 0;
 }
 static inline u32 pci_read(u32 a, u8 off) { outl(0xCF8, a | off); return inl(0xCFC); }
+/* The picture screen of a UEFI boot; base is 0 where there is a VGA text screen instead. */
+typedef struct { u8 *base; u32 width, height, pitch; int bpp; } Framebuffer;
+extern Framebuffer framebuffer;
+extern const u8 py_font[95][16];
+void text_repaint(void);
+

@@ -4,9 +4,20 @@
 header:
     .long 0xE85250D6, 0, header_end - header
     .long -(0xE85250D6 + 0 + (header_end - header))
+    /* A text screen is fine where there is one; otherwise (UEFI) any picture screen. */
+    .short 4, 1
+    .long 12, 2, 0
+    .short 5, 1
+    .long 20, 1280, 800, 32, 0
     .short 0, 0
     .long 8
 header_end:
+
+/* Where GRUB left its notes about the machine. */
+.section .data
+.align 4
+.global py_boot_info
+py_boot_info: .long 0
 
 .section .bss
 .align 16
@@ -28,6 +39,7 @@ gdt_ptr:
 .global _start
 _start:
     cli
+    movl %ebx, py_boot_info
     cld
     movl $stack_top, %esp
     /* GRUB's descriptor table may be gone; interrupts need one of our own. */

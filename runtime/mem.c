@@ -60,6 +60,7 @@ static void collect(void) {
     /* The part of the main stack below here is dead; old pointers there would keep garbage alive. */
     const u8 *here = (const u8 *)regs;
     const u8 *low = py_scan_tasks(here, scan); /* how deep the main stack is, if a task is running */
+    if (low < py_stack || low > py_stack + (1 << 20)) low = 0; /* inside a generator: scan everything */
     if (here > py_stack && here < py_stack + (1 << 20)) low = here;
     if (low) {
         scan(_roots_start, py_stack);

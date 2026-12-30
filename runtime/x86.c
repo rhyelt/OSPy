@@ -1,7 +1,9 @@
 /* x86-64: VGA text screen and serial port, PS/2 keyboard, CMOS clock, TSC timer. */
 #include "x86_io.h"
 
-#define VGA ((volatile u16 *)0xB8000)
+/* The VGA text buffer, or on a picture screen a buffer of our own that is drawn from. */
+static volatile u16 *VGA = (volatile u16 *)0xB8000;
+Framebuffer framebuffer;
 static int row, col, ink = 7, paper = 0;
 /* The cursor shows only while input() waits, or after screen.cursor(True). */
 static int cursor_on, typing;
@@ -16,6 +18,62 @@ static void set_origin(int o) {
     origin = o;
     outb(0x3D4, 0x0C); outb(0x3D5, o >> 8);
     outb(0x3D4, 0x0D); outb(0x3D5, o & 255);
+}
+
+/* What each place on the picture screen shows now: the cell, and whether the cursor is on it. */
+static u32 shown[80 * 25];
+__attribute__((section(".heap"), aligned(16))) static u16 cells[CELLS];
+
+/* Draws the cells that changed since the last time. */
+static void paint(int cursor) {
+    static const u32 rgb[16] = {0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+        0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF};
+    int scale = framebuffer.width / 640 < framebuffer.height / 400 ? framebuffer.width / 640 : framebuffer.height / 400;
+    int bytes = framebuffer.bpp / 8;
+    u8 *corner = framebuffer.base + (framebuffer.height - 400 * scale) / 2 * framebuffer.pitch + (framebuffer.width - 640 * scale) / 2 * bytes;
+    for (int at = 0; at < 80 * 25; at++) {
+        u16 cell = CELL(at);
+        u32 want = cell | (u32)(at == cursor) << 16 | 1u << 17;
+        if (shown[at] == want) continue;
+        shown[at] = want;
+        u8 c = cell & 255;
+        u32 ink_rgb = rgb[cell >> 8 & 15], paper_rgb = rgb[cell >> 12];
+        for (int y = 0; y < 16 * scale; y++) {
+            u8 bits = c >= 32 && c < 127 ? py_font[c - 32][y / scale] : 0;
+            if (at == cursor && y / scale >= 14) bits = 0xFF;
+            u8 *to = corner + (u64)(at / 80 * 16 * scale + y) * framebuffer.pitch + at % 80 * 8 * scale * bytes;
+            for (int x = 0; x < 8 * scale; x++, to += bytes) {
+                u32 color = bits & 0x80 >> x / scale ? ink_rgb : paper_rgb;
+                to[0] = color; to[1] = color >> 8; to[2] = color >> 16;
+                if (bytes == 4) to[3] = 0;
+            }
+        }
+    }
+}
+
+static void blank_picture(void) {
+    __builtin_memset(framebuffer.base, 0, (u64)framebuffer.pitch * framebuffer.height);
+    __builtin_memset(shown, 0, sizeof shown);
+}
+
+/* GRUB says what kind of screen it set up. */
+static void find_screen(void) {
+    extern u32 py_boot_info;
+    const u8 *info = (const u8 *)(__UINTPTR_TYPE__)py_boot_info;
+    if (!info) return;
+    for (u32 at = 8; at + 8 <= *(const u32 *)info;) {
+        const u32 *tag = (const u32 *)(info + at);
+        if (!tag[0]) break;
+        if (tag[0] == 8) {
+            u64 base = tag[2] | (u64)tag[3] << 32;
+            u8 bpp = info[at + 28], type = info[at + 29];
+            if (type == 1 && base >> 32 == 0 && tag[5] >= 640 && tag[6] >= 400 && (bpp == 32 || bpp == 24)) {
+                framebuffer = (Framebuffer){(u8 *)(__UINTPTR_TYPE__)base, tag[5], tag[6], tag[4], bpp};
+                VGA = cells;
+            }
+        }
+        at += (tag[1] + 7) & ~7u;
+    }
 }
 
 static u64 rdtsc(void) { u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return (u64)hi << 32 | lo; }
@@ -67,6 +125,8 @@ static u16 pit_count(void) {
 }
 
 void hw_init(void) {
+    find_screen();
+    if (framebuffer.base) blank_picture();
     timer_init();
     outb(0x3F9, 0); outb(0x3FB, 0x80); outb(0x3F8, 1); outb(0x3F9, 0);
     outb(0x3FB, 3); outb(0x3FA, 0xC7); outb(0x3FC, 3);
@@ -93,6 +153,10 @@ u64 hw_us(void) { return (rdtsc() - tsc_start) / tsc_per_us; }
 
 /* Keeps the blinking cursor where the next character will appear. */
 static void move_cursor(void) {
+    if (framebuffer.base) {
+        paint(cursor_on || typing ? row * 80 + col : -1);
+        return;
+    }
     u16 at = origin + (cursor_on || typing ? row * 80 + col : 80 * 25); /* off screen hides it */
     outb(0x3D4, 0x0F); outb(0x3D5, at & 255);
     outb(0x3D4, 0x0E); outb(0x3D5, at >> 8);
@@ -149,6 +213,11 @@ void con_write(const char *s, i64 n) {
     for (i64 i = 0; i < n; i++) hw_putc(s[i]);
     batching = 0;
     move_cursor();
+}
+
+/* Puts the text back after graphics. */
+void text_repaint(void) {
+    if (framebuffer.base) blank_picture();
 }
 
 void hw_clear(void) {

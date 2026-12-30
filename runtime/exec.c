@@ -32,6 +32,8 @@ void py_run(const Str *path, const char *file, int line) {
     __asm__ volatile("mfence");
 #elif defined(__aarch64__)
     __asm__ volatile("dsb ish; ic iallu; dsb ish; isb");
+#elif defined(__arm__)
+    __asm__ volatile("dsb; mcr p15, 0, %0, c7, c5, 0; dsb; isb" : : "r"(0));
 #elif defined(__riscv)
     __asm__ volatile("fence.i");
 #endif

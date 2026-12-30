@@ -288,7 +288,44 @@ const Str *py_format(const Str *s, int width, char fill, char align, int flags, 
 }
 static double ten(int e) { double r = 1; for (int i = 0; i < (e < 0 ? -e : e); i++) r *= 10; return e < 0 ? 1 / r : r; }
 
-/* 15 significant digits: close to Python's output, not always identical. */
+/* The exact decimal digits of m * 2^e. Returns how many; `point` of them are before the dot. */
+static int exact(u64 m, int e, char *out, int *point) {
+    u32 limb[96];
+    int n = 0;
+    for (; m; m /= 1000000000) limb[n++] = m % 1000000000;
+    /* 2^-e is 5^-e shifted -e places, so only multiplication is ever needed. */
+    for (int left = e < 0 ? -e : e; left;) {
+        int step = e < 0 ? (left > 13 ? 13 : left) : (left > 30 ? 30 : left);
+        u64 by = 1, carry = 0;
+        for (int i = 0; i < step; i++) by *= e < 0 ? 5 : 2;
+        for (int i = 0; i < n; i++) {
+            u64 x = limb[i] * by + carry;
+            limb[i] = x % 1000000000;
+            carry = x / 1000000000;
+        }
+        for (; carry; carry /= 1000000000) limb[n++] = carry % 1000000000;
+        left -= step;
+    }
+    int len = 0;
+    for (int i = n - 1; i >= 0; i--)
+        for (u32 d = 100000000, x = limb[i]; d; d /= 10)
+            if (len || x / d % 10) out[len++] = '0' + x / d % 10;
+    *point = len + (e < 0 ? e : 0);
+    return len;
+}
+/* The digit worth 10^-place, where the number's own dot follows `point` digits. */
+static int digit(const char *d, int len, int point, int at) { at += point; return at >= 0 && at < len ? d[at] - '0' : 0; }
+/* Compares the digits `a` (first one worth 10^(top-1)) with another number. */
+static int compare(const char *a, int na, int top, const char *d, int len, int point) {
+    int first = top > point ? top : point, last = na - top > len - point ? na - top : len - point;
+    for (int at = -first; at < last; at++) {
+        int x = digit(a, na, top, at), y = digit(d, len, point, at);
+        if (x != y) return x - y;
+    }
+    return 0;
+}
+
+/* As CPython: the fewest digits that read back as the same number. */
 const Str *py_str_float(double v, const char *file, int line) {
     if (v != v) return py_str_new("nan", 3, file, line);
     if (v > 1.7976931348623157e308) return py_str_new("inf", 3, file, line);
@@ -296,33 +333,53 @@ const Str *py_str_float(double v, const char *file, int line) {
     char out[48]; int n = 0;
     if (__builtin_signbit(v)) out[n++] = '-', v = -v;
     if (v == 0) { memcpy(out + n, "0.0", 3); return py_str_new(out, n + 3, file, line); }
-    int e = 0;
-    for (double t = v; t >= 10; t /= 10) e++;
-    for (double t = v; t < 1; t *= 10) e--;
-    int shift = 14 - e;
-    double scaled = shift > 300 ? v * ten(300) * ten(shift - 300) : shift >= 0 ? v * ten(shift) : v / ten(-shift);
-    u64 m = (u64)(scaled + 0.5);
-    if (m >= 1000000000000000ULL) m /= 10, e++;
-    char dig[15];
-    for (int i = 14; i >= 0; i--) dig[i] = '0' + m % 10, m /= 10;
-    int len = 15;
+    u64 bits = py_f2s(v), m = bits & 0xFFFFFFFFFFFFFULL;
+    int power = bits >> 52;
+    if (power) m |= 1ULL << 52;
+    int e = (power ? power : 1) - 1075;
+    /* Any decimal between the halfway points to the neighbouring numbers reads back as v;
+       below a power of two the neighbour is twice as close. */
+    int narrow = power > 1 && m == 1ULL << 52;
+    char value[800], low[800], high[800];
+    int vp, lp, hp;
+    int vn = exact(m, e, value, &vp);
+    int ln = narrow ? exact(4 * m - 1, e - 2, low, &lp) : exact(2 * m - 1, e - 1, low, &lp);
+    int hn = exact(2 * m + 1, e - 1, high, &hp);
+    int even = !(m & 1);
+    char dig[20]; int len = 0, top = vp;
+    for (int keep = 1; keep <= 17; keep++) {
+        top = vp;
+        for (int i = 0; i < keep; i++) dig[i] = i < vn ? value[i] : '0';
+        int next = keep < vn ? value[keep] - '0' : 0, rest = 0;
+        for (int i = keep + 1; i < vn; i++) rest |= value[i] != '0';
+        if (next > 5 || (next == 5 && (rest || (dig[keep - 1] & 1)))) {
+            int i = keep - 1;
+            while (i >= 0 && dig[i] == '9') dig[i--] = '0';
+            if (i >= 0) dig[i]++;
+            else { dig[0] = '1'; top++; }
+        }
+        len = keep;
+        int above = compare(dig, len, top, low, ln, lp), below = compare(dig, len, top, high, hn, hp);
+        if ((above > 0 || (even && above == 0)) && (below < 0 || (even && below == 0))) break;
+    }
     while (len > 1 && dig[len - 1] == '0') len--;
-    if (e >= 16 || e < -4) {
+    int exp = top - 1;
+    if (exp >= 16 || exp < -4) {
         out[n++] = dig[0];
         if (len > 1) { out[n++] = '.'; for (int i = 1; i < len; i++) out[n++] = dig[i]; }
-        out[n++] = 'e'; out[n++] = e < 0 ? '-' : '+';
-        int a = e < 0 ? -e : e;
+        out[n++] = 'e'; out[n++] = exp < 0 ? '-' : '+';
+        int a = exp < 0 ? -exp : exp;
         if (a >= 100) out[n++] = '0' + a / 100;
         out[n++] = '0' + a / 10 % 10; out[n++] = '0' + a % 10;
-    } else if (e < 0) {
+    } else if (exp < 0) {
         out[n++] = '0'; out[n++] = '.';
-        for (int i = -1; i > e; i--) out[n++] = '0';
+        for (int i = -1; i > exp; i--) out[n++] = '0';
         for (int i = 0; i < len; i++) out[n++] = dig[i];
     } else {
-        for (int i = 0; i <= e; i++) out[n++] = i < len ? dig[i] : '0';
+        for (int i = 0; i <= exp; i++) out[n++] = i < len ? dig[i] : '0';
         out[n++] = '.';
-        if (len <= e + 1) out[n++] = '0';
-        for (int i = e + 1; i < len; i++) out[n++] = dig[i];
+        if (len <= exp + 1) out[n++] = '0';
+        for (int i = exp + 1; i < len; i++) out[n++] = dig[i];
     }
     return py_str_new(out, n, file, line);
 }

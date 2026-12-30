@@ -1,0 +1,349 @@
+//! Finds every class, function and hint before any code is written.
+
+use super::*;
+
+impl<'a> Compiler<'a> {
+    // ----- declarations -----
+
+    pub(super) fn annotation(&mut self, m: usize, e: &Expr) -> Result<Ty> {
+        let bad = || "type hints may be int, float, bool, str, None, list[..], dict[..] or a class".to_string();
+        match e {
+            Expr::Constant(c) if c.value == ast::Constant::None => Ok(NONE),
+            Expr::Constant(c) => match &c.value {
+                // A quoted hint: a class name, possibly written as also allowing None.
+                ast::Constant::Str(s) => {
+                    let s = s.trim();
+                    let inner = s.strip_suffix("None").and_then(|x| x.trim_end().strip_suffix('|'))
+                        .or_else(|| s.strip_prefix("None").and_then(|x| x.trim_start().strip_prefix('|')))
+                        .or_else(|| s.strip_prefix("Optional[").and_then(|x| x.strip_suffix(']')));
+                    let ty = self.named_type(m, inner.unwrap_or(s).trim()).ok_or_else(|| self.err(m, e, "TypeError", bad()))?;
+                    Ok(if inner.is_some() { self.or_none(m, e, ty) } else { ty })
+                }
+                _ => Err(self.err(m, e, "TypeError", bad())),
+            },
+            Expr::Name(_) | Expr::Attribute(_) => {
+                dotted(e).and_then(|n| self.named_type(m, &n)).ok_or_else(|| self.err(m, e, "TypeError", bad()))
+            }
+            Expr::BinOp(o) if o.op == ast::Operator::BitOr && (is_none(&o.left) || is_none(&o.right)) => {
+                let inner = if is_none(&o.left) { &o.right } else { &o.left };
+                let ty = self.annotation(m, inner)?;
+                Ok(self.or_none(m, e, ty))
+            }
+            Expr::Subscript(s) => match dotted(&s.value).as_deref() {
+                Some("Optional" | "typing.Optional") => {
+                    let ty = self.annotation(m, &s.slice)?;
+                    Ok(self.or_none(m, e, ty))
+                }
+                Some("list") => {
+                    let elem = self.annotation(m, &s.slice)?;
+                    let key = self.key(m, e, "hint");
+                    Ok(self.t.keyed(key, K::List(elem)))
+                }
+                // What a generator function gives back: the first part is what it yields.
+                Some("Iterator" | "Iterable" | "Generator" | "typing.Iterator" | "typing.Iterable" | "typing.Generator") => {
+                    let first = match &*s.slice {
+                        Expr::Tuple(t) if !t.elts.is_empty() => &t.elts[0],
+                        other => other,
+                    };
+                    let elem = self.annotation(m, first)?;
+                    let key = self.key(m, e, "hint");
+                    Ok(self.t.keyed(key, K::Gen(elem)))
+                }
+                Some("set") => {
+                    let elem = self.annotation(m, &s.slice)?;
+                    let key = self.key(m, e, "hint");
+                    Ok(self.t.keyed(key, K::Set(elem)))
+                }
+                Some("tuple") => {
+                    let parts = match &*s.slice {
+                        Expr::Tuple(t) => t.elts.iter().collect(),
+                        other => vec![other],
+                    };
+                    let items = parts.into_iter().map(|p| self.annotation(m, p)).collect::<Result<Vec<_>>>()?;
+                    let key = self.key(m, e, "hint");
+                    Ok(self.t.tuple(key, items))
+                }
+                Some("dict") => match &*s.slice {
+                    Expr::Tuple(t) if t.elts.len() == 2 => {
+                        let k = self.annotation(m, &t.elts[0])?;
+                        let v = self.annotation(m, &t.elts[1])?;
+                        let key = self.key(m, e, "hint");
+                        Ok(self.t.keyed(key, K::Dict(k, v)))
+                    }
+                    _ => Err(self.err(m, e, "TypeError", "write dict[key_type, value_type]")),
+                },
+                _ => Err(self.err(m, e, "TypeError", bad())),
+            },
+            _ => Err(self.err(m, e, "TypeError", bad())),
+        }
+    }
+
+    /// The type of a hint that also allows None.
+    fn or_none(&mut self, m: usize, e: &Expr, ty: Ty) -> Ty {
+        if matches!(self.t.kind(ty), K::Class(_) | K::Opt(_) | K::None) {
+            return ty;
+        }
+        let key = self.key(m, e, "optional");
+        self.t.keyed(key, K::Opt(ty))
+    }
+
+    pub(super) fn named_type(&mut self, m: usize, name: &str) -> Option<Ty> {
+        Some(match name {
+            "int" => INT,
+            "float" => FLOAT,
+            "bool" => BOOL,
+            "str" => STR,
+            _ => {
+                let c = match self.names[m].get(name) {
+                    Some(Sym::Class(c)) => *c,
+                    _ => {
+                        let (module, class) = name.rsplit_once('.')?;
+                        let t = self.module_index(module)?;
+                        self.classes.iter().position(|c| c.module == t && c.name == class)?
+                    }
+                };
+                self.class_type(c)
+            }
+        })
+    }
+
+    pub(super) fn class_type(&mut self, c: usize) -> Ty {
+        self.t.keyed(format!("class{c}"), K::Class(c))
+    }
+
+    pub(super) fn signature(&mut self, m: usize, cname: &str, f: &ast::StmtFunctionDef, class: Option<usize>) -> Result<()> {
+        if !f.decorator_list.is_empty() && class.is_some() {
+            return Err(self.err(m, f, "SyntaxError", "decorators on methods are not supported yet"));
+        }
+        let a = &f.args;
+        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.kwarg.is_some() {
+            return Err(self.err(m, f, "SyntaxError", "only plain parameters are supported yet"));
+        }
+        let mut params = Vec::new();
+        let mut defaults = Vec::new();
+        for (i, p) in a.args.iter().enumerate() {
+            let ty = match (&p.def.annotation, class) {
+                (_, Some(c)) if i == 0 => self.class_type(c),
+                (Some(hint), _) => self.annotation(m, hint)?,
+                (None, _) => self.t.var(format!("{cname}.{}", p.def.arg)),
+            };
+            if p.default.is_some() {
+                let slot = format!("gd_{cname}_{}", p.def.arg);
+                self.defaults.insert(slot.clone(), ty);
+                defaults.push((slot, ty));
+            }
+            params.push((p.def.arg.to_string(), ty));
+        }
+        if let Some(p) = &a.vararg {
+            let elem = match &p.annotation {
+                Some(hint) => self.annotation(m, hint)?,
+                None => self.t.var(format!("{cname}.*")),
+            };
+            params.push((p.arg.to_string(), self.t.keyed(format!("{cname}.args"), K::List(elem))));
+        }
+        if class.is_some() && params.is_empty() {
+            return Err(self.err(m, f, "TypeError", "a method needs a `self` parameter"));
+        }
+        let ret = match &f.returns {
+            Some(r) => self.annotation(m, r)?,
+            None => self.t.var(format!("{cname}.return")),
+        };
+        if yields(&f.body) {
+            self.generator_type(m, f, ret, cname)?;
+        }
+        if self.funcs.insert(cname.to_string(), Func { params, ret, defaults, star: a.vararg.is_some() }).is_some() {
+            return Err(self.err(m, f, "SyntaxError", format!("`{}` is defined twice", f.name)));
+        }
+        Ok(())
+    }
+
+    pub(super) fn declare(&mut self) -> Result<()> {
+        for (name, parent) in BUILTIN_ERRORS {
+            self.errors.insert(name.to_string(), parent.to_string());
+        }
+        // Classes and functions first, so hints and imports can refer to them.
+        for (m, module) in self.p.modules.iter().enumerate() {
+            let mut table = HashMap::new();
+            for stmt in &module.body {
+                match stmt {
+                    Stmt::FunctionDef(f) => {
+                        // A decorated function is whatever its decorators give back: a variable.
+                        let sym = if f.decorator_list.is_empty() { Sym::Func(format!("f{m}_{}", f.name)) } else { Sym::Global(m, f.name.to_string()) };
+                        table.insert(f.name.to_string(), sym);
+                    }
+                    Stmt::ClassDef(c) => {
+                        if !c.decorator_list.is_empty() || !c.keywords.is_empty() {
+                            return Err(module.err(stmt, "SyntaxError", "this kind of class is not supported yet"));
+                        }
+                        let name = c.name.to_string();
+                        match c.bases.first().filter(|_| c.bases.len() == 1).map(|b| dotted(b).unwrap_or_default()) {
+                            Some(base) if self.errors.contains_key(&base) => {
+                                let empty = c.body.iter().all(|s| matches!(s, Stmt::Pass(_)) || matches!(s, Stmt::Expr(e) if literal_str(&e.value).is_some()));
+                                if !empty {
+                                    return Err(module.err(stmt, "SyntaxError", "an exception class may only contain `pass`"));
+                                }
+                                self.errors.insert(name, base);
+                            }
+                            _ => {
+                                let id = self.classes.len();
+                                self.classes.push(Class { module: m, name: name.clone(), fields: Vec::new(), bases: Vec::new(), mro: vec![id], methods: BTreeMap::new() });
+                                self.t.class_names.push(name.clone());
+                                self.t.class_mro.push(vec![id]);
+                                table.insert(name, Sym::Class(id));
+                            }
+                        }
+                    }
+                    Stmt::Import(i) => {
+                        for a in &i.names {
+                            let full = a.name.to_string();
+                            match &a.asname {
+                                Some(alias) => table.insert(alias.to_string(), Sym::Module(full)),
+                                None => {
+                                    let first = full.split('.').next().unwrap().to_string();
+                                    table.insert(first.clone(), Sym::Module(first))
+                                }
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.names.push(table);
+        }
+        for (m, module) in self.p.modules.iter().enumerate() {
+            for stmt in &module.body {
+                let Stmt::ImportFrom(i) = stmt else { continue };
+                let base = i.module.as_ref().map(|x| x.to_string()).unwrap_or_default();
+                if base == "typing" && self.module_index("typing").is_none() {
+                    continue;
+                }
+                for a in &i.names {
+                    let name = a.name.to_string();
+                    let alias = a.asname.as_ref().map_or(name.clone(), |x| x.to_string());
+                    let full = format!("{base}.{name}");
+                    let sym = if base == "kernel" || self.module_index(&full).is_some() {
+                        Sym::Module(full)
+                    } else if let Some(t) = self.module_index(&base) {
+                        let mut defined = HashSet::new();
+                        walk(&self.p.modules[t].body, &mut |s| match s {
+                            Stmt::Assign(a) => a.targets.iter().for_each(|x| target_names(x, &mut defined)),
+                            Stmt::AnnAssign(a) => target_names(&a.target, &mut defined),
+                            _ => {}
+                        });
+                        match self.names[t].get(&name) {
+                            Some(s @ (Sym::Func(_) | Sym::Class(_) | Sym::Global(..))) => s.clone(),
+                            _ if defined.contains(&name) => Sym::Global(t, name.clone()),
+                            _ if self.errors.contains_key(&name) => continue,
+                            _ => return Err(module.err(stmt, "ImportError", format!("cannot import name `{name}` from `{base}`"))),
+                        }
+                    } else {
+                        Sym::Module(full)
+                    };
+                    self.names[m].insert(alias, sym);
+                }
+            }
+        }
+        for (m, module) in self.p.modules.iter().enumerate() {
+            for stmt in &module.body {
+                let Stmt::ClassDef(c) = stmt else { continue };
+                let Some(Sym::Class(id)) = self.names[m].get(c.name.as_str()).cloned() else { continue };
+                for base in c.bases.iter().map(|b| dotted(b).unwrap_or_default()).filter(|b| b != "object") {
+                    let K::Class(up) = self.named_type(m, &base).map_or(K::Var, |t| self.t.kind(t)) else {
+                        return Err(module.err(stmt, "NameError", format!("`{base}` is not a class")));
+                    };
+                    self.classes[id].bases.push(up);
+                }
+                for s in &c.body {
+                    if let Stmt::FunctionDef(f) = s {
+                        let cname = method(m, c.name.as_str(), f.name.as_str());
+                        self.method_class.insert(cname.clone(), id);
+                        self.classes[id].methods.insert(f.name.to_string(), cname);
+                    }
+                }
+            }
+        }
+        for id in 0..self.classes.len() {
+            self.order(id, &mut Vec::new())?;
+        }
+        for (m, module) in self.p.modules.iter().enumerate() {
+            for stmt in &module.body {
+                match stmt {
+                    Stmt::FunctionDef(f) => self.signature(m, &format!("f{m}_{}", f.name), f, None)?,
+                    Stmt::ClassDef(c) => {
+                        let Some(Sym::Class(id)) = self.names[m].get(c.name.as_str()).cloned() else { continue };
+                        for s in &c.body {
+                            match s {
+                                Stmt::FunctionDef(f) => self.signature(m, &method(m, c.name.as_str(), f.name.as_str()), f, Some(id))?,
+                                Stmt::AnnAssign(a) if a.value.is_none() => {
+                                    let ty = self.annotation(m, &a.annotation)?;
+                                    let name = dotted(&a.target).unwrap_or_default();
+                                    self.classes[id].fields.push((name, ty));
+                                }
+                                Stmt::Pass(_) => {}
+                                Stmt::Expr(e) if literal_str(&e.value).is_some() => {}
+                                _ => return Err(module.err(s, "SyntaxError", "a class may contain only methods and `name: type` fields")),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A method defined at several levels must take and give the same types.
+        for id in 0..self.classes.len() {
+            let names: BTreeSet<String> = self.classes[id].mro.iter().flat_map(|c| self.classes[*c].methods.keys().cloned()).collect();
+            for name in names.iter().filter(|n| *n != "__init__") {
+                let found: Vec<String> = self.classes[id].mro.iter().filter_map(|c| self.classes[*c].methods.get(name)).cloned().collect();
+                for pair in found.windows(2) {
+                    let (mine, theirs) = (self.funcs[&pair[0]].clone(), self.funcs[&pair[1]].clone());
+                    let same = mine.params.len() == theirs.params.len()
+                        && mine.params.iter().zip(&theirs.params).skip(1).all(|(a, b)| self.t.unify(a.1, b.1))
+                        && self.t.unify(mine.ret, theirs.ret);
+                    if !same {
+                        let class = &self.classes[id];
+                        return Err(Box::new(Error::plain(&self.p.modules[class.module].file, "TypeError",
+                            format!("`{}.{name}` overrides a method and must take and return the same types", class.name))));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Python's method resolution order (C3).
+    fn order(&mut self, id: usize, open: &mut Vec<usize>) -> Result<()> {
+        let class = &self.classes[id];
+        let file = &self.p.modules[class.module].file;
+        let fail = |what: &str| Box::new(Error::plain(file, "TypeError", format!("class `{}`: {what}", class.name)));
+        if open.contains(&id) {
+            return Err(fail("classes cannot inherit from each other"));
+        }
+        let bases = class.bases.clone();
+        open.push(id);
+        for b in &bases {
+            self.order(*b, open)?;
+        }
+        open.pop();
+        let mut lists: Vec<Vec<usize>> = bases.iter().map(|b| self.classes[*b].mro.clone()).chain([bases.clone()]).collect();
+        let mut mro = vec![id];
+        loop {
+            lists.retain(|l| !l.is_empty());
+            if lists.is_empty() {
+                break;
+            }
+            let next = lists.iter().map(|l| l[0]).find(|head| lists.iter().all(|l| !l[1..].contains(head)));
+            let Some(next) = next else {
+                let class = &self.classes[id];
+                return Err(Box::new(Error::plain(&self.p.modules[class.module].file, "TypeError",
+                    format!("class `{}`: its bases put their own bases in different orders", class.name))));
+            };
+            mro.push(next);
+            lists.iter_mut().filter(|l| l[0] == next).for_each(|l| {
+                l.remove(0);
+            });
+        }
+        self.classes[id].mro = mro.clone();
+        self.t.class_mro[id] = mro;
+        Ok(())
+    }
+}

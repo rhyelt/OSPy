@@ -2,6 +2,7 @@ mod build;
 mod compile;
 mod elf;
 mod error;
+mod font;
 mod project;
 mod types;
 

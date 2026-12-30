@@ -1,6 +1,6 @@
 //! Static types, solved by unification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub type Ty = usize;
 
@@ -19,6 +19,9 @@ pub enum K {
     Tuple(usize),
     Set(Ty),
     Func(usize),
+    Gen(Ty),
+    /// A value of the inner type, or `None`.
+    Opt(Ty),
 }
 
 pub const INT: Ty = 0;
@@ -32,11 +35,14 @@ pub struct Types {
     nodes: Vec<(Ty, K)>,
     keyed: HashMap<String, Ty>,
     pub class_names: Vec<String>,
-    pub class_base: Vec<Option<usize>>,
+    /// Each class followed by everything it inherits from, in lookup order.
+    pub class_mro: Vec<Vec<usize>>,
     /// Element types of each tuple type.
     pub tuples: Vec<Vec<Ty>>,
     /// Parameter and result types of each function type.
     pub funcs: Vec<(Vec<Ty>, Ty)>,
+    /// Class types that were worked out from values, and may still move to a base class.
+    soft: HashSet<Ty>,
     /// Bumped whenever something new is learned.
     pub changes: usize,
 }
@@ -44,7 +50,7 @@ pub struct Types {
 impl Types {
     pub fn new() -> Types {
         let base = [K::Int, K::Float, K::Bool, K::Str, K::None, K::File];
-        Types { nodes: base.into_iter().enumerate().collect(), keyed: HashMap::new(), class_names: Vec::new(), class_base: Vec::new(), tuples: Vec::new(), funcs: Vec::new(), changes: 0 }
+        Types { nodes: base.into_iter().enumerate().collect(), keyed: HashMap::new(), class_names: Vec::new(), class_mro: Vec::new(), tuples: Vec::new(), funcs: Vec::new(), soft: HashSet::new(), changes: 0 }
     }
     pub fn add(&mut self, k: K) -> Ty {
         let id = self.nodes.len();
@@ -80,21 +86,31 @@ impl Types {
         self.keyed(key, K::Func(id))
     }
     /// Whether class `c` is `base` or derives from it.
-    pub fn is_sub(&self, mut c: usize, base: usize) -> bool {
-        for _ in 0..100 {
-            if c == base {
-                return true;
+    pub fn is_sub(&self, c: usize, base: usize) -> bool {
+        c == base || self.class_mro[c].contains(&base)
+    }
+    /// An object of class `c` goes where a `t` is expected to hold objects.
+    pub fn hold(&mut self, t: Ty, c: usize) {
+        let root = self.find(t);
+        match self.nodes[root].1 {
+            K::Opt(inner) => self.hold(inner, c),
+            K::Var => {
+                let node = self.add(K::Class(c));
+                self.soft.insert(node);
+                self.link(root, node);
             }
-            match self.class_base[c] {
-                Some(up) => c = up,
-                None => break,
+            K::Class(held) if self.soft.contains(&root) && !self.is_sub(c, held) => {
+                if let Some(&base) = self.class_mro[held].iter().find(|base| self.is_sub(c, **base)) {
+                    self.nodes[root].1 = K::Class(base);
+                    self.changes += 1;
+                }
             }
+            _ => {}
         }
-        false
     }
     fn parts(&self, t: Ty) -> Vec<Ty> {
         match self.nodes[t].1 {
-            K::List(e) | K::Set(e) => vec![e],
+            K::List(e) | K::Set(e) | K::Gen(e) | K::Opt(e) => vec![e],
             K::Dict(k, v) => vec![k, v],
             K::Tuple(i) => self.tuples[i].clone(),
             K::Func(i) => self.funcs[i].0.iter().copied().chain([self.funcs[i].1]).collect(),
@@ -108,7 +124,29 @@ impl Types {
         t
     }
     pub fn kind(&self, t: Ty) -> K {
-        self.nodes[self.find(t)].1
+        match self.nodes[self.find(t)].1 {
+            // An object can be None already.
+            K::Opt(inner) => match self.kind(inner) {
+                k @ K::Class(_) => k,
+                _ => self.nodes[self.find(t)].1,
+            },
+            k => k,
+        }
+    }
+    /// Lets the slot `t` hold `None` too. False for a type that is fixed.
+    pub fn optional(&mut self, t: Ty) -> bool {
+        match self.kind(t) {
+            K::Opt(_) | K::Class(_) => true,
+            K::None => false,
+            _ if t <= FILE => false,
+            kind => {
+                let inner = if self.nodes[t].0 == t { self.add(kind) } else { self.find(t) };
+                let opt = self.add(K::Opt(inner));
+                self.nodes[t].0 = opt;
+                self.changes += 1;
+                true
+            }
+        }
     }
     fn contains(&self, hay: Ty, var: Ty, depth: usize) -> bool {
         let hay = self.find(hay);
@@ -117,6 +155,7 @@ impl Types {
             || self.parts(hay).into_iter().any(|p| self.contains(p, var, depth + 1))
     }
     pub fn unify(&mut self, a: Ty, b: Ty) -> bool {
+        let (slot_a, slot_b) = (a, b);
         let (a, b) = (self.find(a), self.find(b));
         if a == b {
             return true;
@@ -124,8 +163,20 @@ impl Types {
         match (self.nodes[a].1, self.nodes[b].1) {
             (K::Var, _) => self.link(a, b),
             (_, K::Var) => self.link(b, a),
+            (K::Opt(x), K::Opt(y)) => self.unify(x, y),
+            (K::Opt(_), K::None) | (K::None, K::Opt(_)) => true,
+            // The other side learns that it can be None as well, where it may.
+            (K::Opt(x), _) => {
+                self.optional(slot_b);
+                let other = match self.kind(slot_b) {
+                    K::Opt(y) => y,
+                    _ => slot_b,
+                };
+                self.unify(x, other)
+            }
+            (_, K::Opt(_)) => self.unify(slot_b, slot_a),
             (K::List(x), K::List(y)) => self.unify(x, y),
-            (K::Set(x), K::Set(y)) => self.unify(x, y),
+            (K::Set(x), K::Set(y)) | (K::Gen(x), K::Gen(y)) => self.unify(x, y),
             (K::Dict(k1, v1), K::Dict(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
             (K::Tuple(_), K::Tuple(_)) | (K::Func(_), K::Func(_)) => {
                 let (x, y) = (self.parts(a), self.parts(b));
@@ -157,6 +208,8 @@ impl Types {
             K::Set(e) => format!("set[{}]", self.name(e)),
             K::Tuple(i) => format!("tuple[{}]", self.tuples[i].iter().map(|t| self.name(*t)).collect::<Vec<_>>().join(", ")),
             K::Func(_) => "function".into(),
+            K::Gen(_) => "generator".into(),
+            K::Opt(e) => format!("Optional[{}]", self.name(e)),
         }
     }
     pub fn c(&self, t: Ty) -> String {
@@ -167,12 +220,15 @@ impl Types {
             K::File => "File *".into(),
             K::List(_) | K::Set(_) | K::Tuple(_) => "List *".into(),
             K::Func(_) => "Closure *".into(),
+            K::Gen(_) => "Gen *".into(),
+            K::Opt(e) if matches!(self.kind(e), K::Int | K::Float | K::Bool | K::Var | K::None) => "u64 *".into(),
+            K::Opt(e) => self.c(e),
             K::Dict(..) => "Dict *".into(),
             K::Class(c) => format!("struct C{c} *"),
             _ => "i64".into(),
         }
     }
     pub fn is_pointer(&self, t: Ty) -> bool {
-        matches!(self.kind(t), K::Str | K::File | K::List(_) | K::Dict(..) | K::Class(_) | K::Set(_) | K::Tuple(_) | K::Func(_))
+        matches!(self.kind(t), K::Str | K::File | K::List(_) | K::Dict(..) | K::Class(_) | K::Set(_) | K::Tuple(_) | K::Func(_) | K::Gen(_) | K::Opt(_))
     }
 }

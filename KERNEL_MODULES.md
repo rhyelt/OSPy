@@ -9,7 +9,7 @@ or `from kernel import screen`.
 On x86 the CPU halts while sleeping or waiting for a key.
 
 ## kernel.cpu
-`arch("x86-64" | "x86" | "aarch64" | "riscv64")`, once in the whole OS. `x86` is 32-bit.
+`arch("x86-64" | "x86" | "aarch64" | "arm" | "riscv64" | "riscv32")`, once in the whole OS. `x86`, `arm` and `riscv32` are 32-bit.
 
 ## kernel.filesys
 ```python
@@ -94,4 +94,4 @@ Positions are text cells, or pixels while `kernel.gui` is on.
 - `http`: e1000 network card with QEMU/VirtualBox NAT addresses; no `https`.
 - `gui`: the VirtualBox and QEMU display adapters. `mouse`: PS/2.
 - `gui`, `mouse`, `sound` and `http` are x86 only.
-- `aarch64` and `riscv64`: QEMU `virt` machine only, with a serial console.
+- `aarch64`, `arm`, `riscv64` and `riscv32`: QEMU `virt` machine only, with a serial console.

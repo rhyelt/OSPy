@@ -24,7 +24,13 @@ static void switch_next(void) {
 
 const u8 *py_scan_tasks(const u8 *here, void (*each)(const u8 *, const u8 *)) {
     for (int i = 1; i <= TASKS; i++)
-        if (task[i].live) each(i == current ? here : task[i].low ? task[i].low : stacks[i - 1] + STACK, stacks[i - 1] + STACK);
+        {
+        if (!task[i].live) continue;
+        const u8 *low = i == current ? here : task[i].low ? task[i].low : stacks[i - 1] + STACK;
+        /* Not on its own stack: it is inside a generator, so look at all of it. */
+        if (low < stacks[i - 1] || low > stacks[i - 1] + STACK) low = stacks[i - 1];
+        each(low, stacks[i - 1] + STACK);
+    }
     return current ? task[0].low : 0;
 }
 

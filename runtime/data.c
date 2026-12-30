@@ -52,8 +52,11 @@ void py_insert(List *l, i64 i, u64 v, const char *file, int line) {
     l->items[i] = v;
     forget(l);
 }
+/* Reads an optional value: what it points at, for numbers. */
+static u64 held(u64 v, const Desc *d) { return d->a->kind == D_INT || d->a->kind == D_FLOAT || d->a->kind == D_BOOL ? *(const u64 *)v : v; }
 _Bool py_eq(u64 a, u64 b, const Desc *d) {
     switch (d->kind) {
+    case D_OPT: return a && b ? py_eq(held(a, d), held(b, d), d->a) : a == b;
     case D_FLOAT: return py_s2f(a) == py_s2f(b);
     case D_STR: return py_str_cmp((const Str *)a, (const Str *)b) == 0;
     case D_TUPLE: {
@@ -85,6 +88,10 @@ _Bool py_eq(u64 a, u64 b, const Desc *d) {
     }
 }
 int py_order(u64 a, u64 b, const Desc *d) {
+    if (d->kind == D_OPT) {
+        if (!a || !b) py_fail("TypeError", "cannot order None", "?", 0);
+        return py_order(held(a, d), held(b, d), d->a);
+    }
     if (d->kind == D_STR) return py_str_cmp((const Str *)a, (const Str *)b);
     if (d->kind == D_TUPLE || d->kind == D_LIST) {
         const List *x = (const List *)a, *y = (const List *)b;
@@ -109,6 +116,7 @@ static u64 mix(u64 x) {
 /* Equal values give equal hashes; kinds that can't be hashed cheaply share one. */
 static u64 hash(u64 v, const Desc *d) {
     switch (d->kind) {
+    case D_OPT: return v ? hash(held(v, d), d->a) : 0;
     case D_STR: {
         const Str *s = (const Str *)v;
         u64 h = 1469598103934665603ULL;
@@ -213,6 +221,19 @@ u64 py_dict_get_or(const Dict *m, u64 k, u64 other, const Desc *kd) {
     i64 i = py_find_hashed((List *)&m->keys, k, kd);
     return i < 0 ? other : m->vals.items[i];
 }
+u64 *py_box(u64 v, const char *file, int line) {
+    u64 *p = py_alloc(sizeof(u64), file, line);
+    *p = v;
+    return p;
+}
+void *py_some(const void *p, const char *file, int line) {
+    if (!p) py_fail("TypeError", "value is None", file, line);
+    return (void *)p;
+}
+u64 *py_dict_opt(const Dict *m, u64 k, const Desc *kd, const char *file, int line) {
+    i64 i = py_find_hashed((List *)&m->keys, k, kd);
+    return i < 0 ? 0 : py_box(m->vals.items[i], file, line);
+}
 u64 py_dict_pop(Dict *m, u64 k, const Desc *kd, const char *file, int line) {
     u64 v = py_dict_get(m, k, kd, file, line);
     i64 i = py_find_hashed((List *)&m->keys, k, kd);
@@ -227,7 +248,7 @@ static const Str *text(const char *s, const char *file, int line) {
 }
 static const Str *quoted(u64 v, const Desc *d, const char *file, int line) {
     const Str *s = py_repr(v, d, file, line);
-    if (d->kind != D_STR) return s;
+    if (d->kind != D_STR && !(d->kind == D_OPT && d->a->kind == D_STR && v)) return s;
     return py_concat(py_concat(text("'", file, line), s, file, line), text("'", file, line), file, line);
 }
 /* str(value); strings inside lists and dicts are shown quoted. */
@@ -238,6 +259,7 @@ const Str *py_repr(u64 v, const Desc *d, const char *file, int line) {
     case D_BOOL: return text(v ? "True" : "False", file, line);
     case D_STR: return (const Str *)v;
     case D_NONE: return text("None", file, line);
+    case D_OPT: return v ? py_repr(held(v, d), d->a, file, line) : text("None", file, line);
     case D_FUNC: return text("<function>", file, line);
     case D_TUPLE: {
         const List *t = (const List *)v;

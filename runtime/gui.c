@@ -12,6 +12,8 @@ static u64 frame_us = 1000000 / 60, next_frame;
 __attribute__((section(".heap"))) static u8 font[256 * 32];
 static volatile u32 *screen;
 static int width, height, saved;
+/* Pixels from one screen row to the next. */
+static int stride;
 
 __attribute__((weak)) void mouse_bounds(int w, int h, int cell_x, int cell_y) { (void)w; (void)h; (void)cell_x; (void)cell_y; }
 
@@ -54,9 +56,12 @@ static void font_copy(int restore) {
 
 static void text_mode(void) {
     if (!screen) return;
-    dispi(4, 0);
-    registers(1);
-    font_copy(1);
+    if (framebuffer.base) text_repaint();
+    else {
+        dispi(4, 0);
+        registers(1);
+        font_copy(1);
+    }
     screen = 0;
     py_before_crash = 0;
     mouse_bounds(640, 400, 8, 16);
@@ -68,19 +73,29 @@ static void need(const char *file, int line) {
 
 void k_gui_start(i64 w, i64 h, const char *file, int line) {
     if (w < 320 || h < 200 || w > MAXW || h > MAXH || w % 8) py_fail("ValueError", "size must be 320x200 to 1280x1024, width in steps of 8", file, line);
-    static const struct { u16 vendor, device; u8 bar; } cards[] = {{0x1234, 0x1111, 0x10}, {0x80EE, 0xBEEF, 0x10}, {0x15AD, 0x0405, 0x14}};
-    u32 base = 0;
-    for (int i = 0; i < 3 && !base; i++) {
-        u32 pci = pci_find(cards[i].vendor, cards[i].device);
-        if (pci) base = pci_read(pci, cards[i].bar) & ~15u;
+    if (framebuffer.base) {
+        /* UEFI already set the screen up; draw in the middle of it. */
+        if (framebuffer.bpp != 32 || (u32)w > framebuffer.width || (u32)h > framebuffer.height)
+            py_fail("ValueError", "that size does not fit this screen", file, line);
+        width = (int)w; height = (int)h; stride = framebuffer.pitch / 4;
+        for (int c = 32; c < 127; c++) for (int r = 0; r < 16; r++) font[c * 32 + r] = py_font[c - 32][r];
+        text_repaint();
+        screen = (volatile u32 *)framebuffer.base + (framebuffer.height - height) / 2 * stride + (framebuffer.width - width) / 2;
+    } else {
+        static const struct { u16 vendor, device; u8 bar; } cards[] = {{0x1234, 0x1111, 0x10}, {0x80EE, 0xBEEF, 0x10}, {0x15AD, 0x0405, 0x14}};
+        u32 base = 0;
+        for (int i = 0; i < 3 && !base; i++) {
+            u32 pci = pci_find(cards[i].vendor, cards[i].device);
+            if (pci) base = pci_read(pci, cards[i].bar) & ~15u;
+        }
+        if (!base) py_fail("OSError", "no supported display adapter for graphics", file, line);
+        if (!saved) { registers(0); font_copy(0); saved = 1; }
+        width = stride = (int)w; height = (int)h;
+        dispi(4, 0);
+        dispi(1, width); dispi(2, height); dispi(3, 32);
+        dispi(4, 0x41); /* enabled, linear frame buffer */
+        screen = (volatile u32 *)(__UINTPTR_TYPE__)base;
     }
-    if (!base) py_fail("OSError", "no supported display adapter for graphics", file, line);
-    if (!saved) { registers(0); font_copy(0); saved = 1; }
-    width = (int)w; height = (int)h;
-    dispi(4, 0);
-    dispi(1, width); dispi(2, height); dispi(3, 32);
-    dispi(4, 0x41); /* enabled, linear frame buffer */
-    screen = (volatile u32 *)(__UINTPTR_TYPE__)base;
     redraw = 1;
     py_before_crash = text_mode; /* crash messages must be readable */
     mouse_bounds(width, height, 1, 1);
@@ -101,7 +116,7 @@ void k_gui_show(const char *file, int line) {
         if (x == width) continue;
         u32 words = width - x;
         const u32 *from = row + x;
-        volatile u32 *to = screen + y * width + x;
+        volatile u32 *to = screen + y * stride + x;
         for (int i = x; i < width; i++) seen[i] = row[i];
         __asm__ volatile("rep movsl" : "+S"(from), "+D"(to), "+c"(words) : : "memory");
     }

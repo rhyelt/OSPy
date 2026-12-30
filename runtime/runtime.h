@@ -19,10 +19,15 @@ struct Desc {
     const Desc *const *items; /* tuple element types */
     int n;
 };
-enum { D_INT, D_FLOAT, D_BOOL, D_STR, D_LIST, D_DICT, D_OBJ, D_NONE, D_TUPLE, D_SET, D_FUNC };
+enum { D_INT, D_FLOAT, D_BOOL, D_STR, D_LIST, D_DICT, D_OBJ, D_NONE, D_TUPLE, D_SET, D_FUNC, D_OPT };
 /* A function value: its code, then the variables it captured. */
 typedef struct { void *fn; u64 cap[]; } Closure;
 typedef struct { List keys, vals; } Dict; /* ponytail: linear lookup; hash when dicts get big */
+
+/* An optional number is a pointer to its value, other optional values are the value; None is 0. */
+u64 *py_box(u64 v, const char *file, int line);
+void *py_some(const void *p, const char *file, int line);
+u64 *py_dict_opt(const Dict *m, u64 k, const Desc *kd, const char *file, int line);
 
 /* ----- provided by the CPU specific file ----- */
 void hw_init(void);
@@ -41,6 +46,14 @@ typedef struct Handler { Ctx ctx; struct Handler *prev; int depth; } Handler;
 typedef struct { const char *type; const Str *msg; const char *file; int line; } Exc;
 typedef struct { Handler *top; int depth; Exc exc; u8 *stack; /* lowest address; 0 means the main stack */ } ExcState;
 extern ExcState py_state;
+
+/* Generators (gen.c). */
+typedef struct Gen Gen;
+Gen *py_gen(void (*body)(Gen *), int args, const char *file, int line);
+u64 *py_gen_args(Gen *g);
+u64 py_gen_value(const Gen *g);
+_Bool py_next(Gen *g, const char *file, int line);
+void py_yield(Gen *g, u64 value);
 void py_push(Handler *h);
 void py_pop(void);
 int py_exc_in(const char *const *names);
