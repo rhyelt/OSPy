@@ -2,7 +2,9 @@
 #include "x86_io.h"
 
 #define VGA ((volatile u16 *)0xB8000)
-static int row, col, ink = 7, paper = 0, cursor_on = 1;
+static int row, col, ink = 7, paper = 0;
+/* The cursor shows only while input() waits, or after screen.cursor(True). */
+static int cursor_on, typing;
 void (*ps2_mouse)(u8 byte); /* set by kernel.mouse */
 static u64 tsc_per_us, tsc_start;
 static void move_cursor(void);
@@ -91,7 +93,7 @@ u64 hw_us(void) { return (rdtsc() - tsc_start) / tsc_per_us; }
 
 /* Keeps the blinking cursor where the next character will appear. */
 static void move_cursor(void) {
-    u16 at = origin + (cursor_on ? row * 80 + col : 80 * 25); /* off screen hides it */
+    u16 at = origin + (cursor_on || typing ? row * 80 + col : 80 * 25); /* off screen hides it */
     outb(0x3D4, 0x0F); outb(0x3D5, at & 255);
     outb(0x3D4, 0x0E); outb(0x3D5, at >> 8);
 }
@@ -125,6 +127,10 @@ void hw_putc(char c) {
     serial_put((u8)c);
     if (c == '\n') { col = 0; row++; }
     else if (c == '\r') col = 0;
+    else if (c == '\t') {
+        do CELL(row * 80 + col) = (paper << 12 | ink << 8) | ' '; while (++col % 8);
+        if (col == 80) { col = 0; row++; }
+    }
     else if (c == '\b') {
         if (col) col--;
         else if (row) { row--; col = 79; }
@@ -154,6 +160,7 @@ void hw_clear(void) {
 void hw_color(int fg, int bg) { ink = fg; paper = bg; }
 void hw_goto(int x, int y) { col = x < 0 ? 0 : x > 79 ? 79 : x; row = y < 0 ? 0 : y > 24 ? 24 : y; move_cursor(); }
 void hw_cursor(_Bool visible) { cursor_on = visible; move_cursor(); }
+void hw_typing(int delta) { typing += delta; move_cursor(); }
 int hw_column(void) { return col; }
 int hw_row(void) { return row; }
 
@@ -176,6 +183,10 @@ static void scancode(u8 code) {
         static const u8 codes[] = {0x48, 0x50, 0x4B, 0x4D, 0x47, 0x4F, 0x49, 0x51, 0x52, 0x53};
         for (int i = 0; i < 10; i++) if (code == codes[i]) push_key(KEY_UP + i);
         if (code == 0x1C) push_key('\n');
+        if (code == 0x35) push_key('/');
+    } else if (code >= 0x47 && code <= 0x53) {
+        static const char pad[] = "789-456+1230."; /* the number pad */
+        push_key(pad[code - 0x47]);
     } else if (code >= 0x3B && code <= 0x44) push_key(KEY_F1 + code - 0x3B);
     else if (code == 0x57 || code == 0x58) push_key(KEY_F1 + 10 + code - 0x57);
     else if (code < 58) {

@@ -34,6 +34,8 @@ void con_puts(const char *s) { while (*s) hw_putc(*s++); }
 void (*py_idle)(void);
 /* Machines without a wake-up timer just keep polling. */
 __attribute__((weak)) void hw_idle(void) {}
+/* A serial terminal keeps its own cursor. */
+__attribute__((weak)) void hw_typing(int delta) { (void)delta; }
 void py_wait(void) {
     if (py_idle) py_idle();
     else hw_idle();
@@ -265,6 +267,25 @@ const Str *py_str_int(i64 v, const char *file, int line) {
     if (v < 0) buf[--n] = '-';
     return py_str_new(buf + n, 24 - n, file, line);
 }
+const Str *py_format(const Str *s, int width, char fill, char align, int flags, const char *file, int line) {
+    i64 sign = s->len && s->data[0] == '-', digits = sign;
+    while (digits < s->len && s->data[digits] >= '0' && s->data[digits] <= '9') digits++;
+    i64 whole = digits - sign, commas = (flags & 1) && whole ? (whole - 1) / 3 : 0;
+    char plus = (flags & 2) && !sign ? '+' : 0;
+    i64 length = s->len + commas + (plus != 0), pad = width > length ? width - length : 0;
+    i64 before = align == '>' ? pad : align == '^' ? pad / 2 : 0, after = align == '<' ? pad : align == '^' ? pad - before : 0;
+    char *d = py_alloc(length + pad + 1, file, line), *p = d;
+    while (before--) *p++ = fill;
+    if (sign) *p++ = '-';
+    if (plus) *p++ = plus;
+    if (align == '=') while (pad--) *p++ = fill;
+    for (i64 i = sign; i < s->len; i++) {
+        if (commas && i > sign && i < digits && (digits - i) % 3 == 0) *p++ = ',';
+        *p++ = s->data[i];
+    }
+    while (after--) *p++ = fill;
+    return wrap(d, p - d, file, line);
+}
 static double ten(int e) { double r = 1; for (int i = 0; i < (e < 0 ? -e : e); i++) r *= 10; return e < 0 ? 1 / r : r; }
 
 /* 15 significant digits: close to Python's output, not always identical. */
@@ -342,6 +363,35 @@ i64 py_int_str(const Str *s, const char *file, int line) {
     }
     if (!digits) py_fail("ValueError", "invalid literal for int()", file, line);
     return neg ? v : py_sub(0, v, file, line);
+}
+/* int(text, base), with the 0x, 0o or 0b that the base allows. */
+i64 py_int_base(const Str *s, i64 base, const char *file, int line) {
+    if (base < 2 || base > 36) py_fail("ValueError", "int() base must be 2 to 36", file, line);
+    i64 i = 0, end = s->len, v = 0; int neg = 0, digits = 0;
+    while (i < end && space(s->data[i])) i++;
+    while (end > i && space(s->data[end - 1])) end--;
+    if (i < end && (s->data[i] == '-' || s->data[i] == '+')) neg = s->data[i++] == '-';
+    char mark = base == 16 ? 'x' : base == 8 ? 'o' : base == 2 ? 'b' : 0;
+    if (mark && i + 1 < end && s->data[i] == '0' && (s->data[i + 1] | 32) == mark) i += 2;
+    for (; i < end; i++, digits++) {
+        char c = s->data[i];
+        int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'z' ? (c | 32) - 'a' + 10 : 36;
+        if (d >= base) { digits = 0; break; }
+        if (__builtin_mul_overflow(v, base, &v) || __builtin_sub_overflow(v, d, &v))
+            py_fail("OverflowError", "number does not fit in 64 bits", file, line);
+    }
+    if (!digits) py_fail("ValueError", "invalid literal for int()", file, line);
+    return neg ? v : py_sub(0, v, file, line);
+}
+/* hex() and bin(). */
+const Str *py_radix(i64 v, int base, const char *file, int line) {
+    char out[68]; int n = sizeof out, shift = base == 16 ? 4 : 1;
+    u64 u = v < 0 ? 0 - (u64)v : (u64)v;
+    do { out[--n] = "0123456789abcdef"[u & (base - 1)]; u >>= shift; } while (u);
+    out[--n] = base == 16 ? 'x' : 'b';
+    out[--n] = '0';
+    if (v < 0) out[--n] = '-';
+    return py_str_new(out + n, (int)sizeof out - n, file, line);
 }
 double py_float_str(const Str *s, const char *file, int line) {
     const Str *t = py_strip(s, 3, file, line);

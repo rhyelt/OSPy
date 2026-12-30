@@ -113,17 +113,56 @@ void k_gui_fps(i64 limit, const char *file, int line) {
     next_frame = 0;
 }
 static void dot(i64 x, i64 y, u32 c) { if (x >= 0 && y >= 0 && x < width && y < height) back[y * width + x] = c; }
-void k_gui_pixel(i64 x, i64 y, i64 color, const char *file, int line) { need(file, line); dot(x, y, (u32)color); }
-void k_gui_rect(i64 x, i64 y, i64 w, i64 h, i64 color, const char *file, int line) {
-    need(file, line);
-    i64 x1 = x + w > width ? width : x + w, y1 = y + h > height ? height : y + h;
-    for (i64 j = y < 0 ? 0 : y; j < y1; j++)
-        for (i64 i = x < 0 ? 0 : x; i < x1; i++) back[j * width + i] = (u32)color;
+/* Fills the pixels from x0 up to x1 on one row, as far as they are on the screen. */
+static void span(i64 x0, i64 x1, i64 y, u32 c) {
+    if (y < 0 || y >= height) return;
+    if (x0 < 0) x0 = 0;
+    if (x1 > width) x1 = width;
+    if (x0 >= x1) return;
+    u32 *to = back + y * width + x0, n = (u32)(x1 - x0);
+    __asm__ volatile("rep stosl" : "+D"(to), "+c"(n) : "a"(c) : "memory");
 }
-void k_gui_clear(i64 color, const char *file, int line) { need(file, line); k_gui_rect(0, 0, width, height, color, file, line); }
+static void fill(i64 x, i64 y, i64 w, i64 h, u32 c) {
+    i64 y1 = y + h > height ? height : y + h;
+    for (i64 j = y < 0 ? 0 : y; j < y1; j++) span(x, x + w, j, c);
+}
 static void sane(i64 a, i64 b, const char *file, int line) {
     if (a < -100000 || a > 100000 || b < -100000 || b > 100000) py_fail("ValueError", "coordinates are far off the screen", file, line);
 }
+static int scale_of(i64 scale, const char *file, int line) {
+    if (scale < 1 || scale > 32) py_fail("ValueError", "scale must be 1 to 32", file, line);
+    return (int)scale;
+}
+void k_gui_pixel(i64 x, i64 y, i64 color, const char *file, int line) { need(file, line); dot(x, y, (u32)color); }
+i64 k_gui_get(i64 x, i64 y, const char *file, int line) {
+    need(file, line);
+    return x >= 0 && y >= 0 && x < width && y < height ? back[y * width + x] & 0xFFFFFF : 0;
+}
+i64 k_gui_rgb(i64 r, i64 g, i64 b, const char *file, int line) {
+    (void)file; (void)line;
+    r = r < 0 ? 0 : r > 255 ? 255 : r;
+    g = g < 0 ? 0 : g > 255 ? 255 : g;
+    b = b < 0 ? 0 : b > 255 ? 255 : b;
+    return r << 16 | g << 8 | b;
+}
+void k_gui_rect(i64 x, i64 y, i64 w, i64 h, i64 color, const char *file, int line) {
+    need(file, line);
+    sane(x, y, file, line);
+    sane(w, h, file, line);
+    fill(x, y, w, h, (u32)color);
+}
+/* The outline of a rectangle. */
+void k_gui_frame(i64 x, i64 y, i64 w, i64 h, i64 color, const char *file, int line) {
+    need(file, line);
+    sane(x, y, file, line);
+    sane(w, h, file, line);
+    if (w <= 0 || h <= 0) return;
+    fill(x, y, w, 1, (u32)color);
+    fill(x, y + h - 1, w, 1, (u32)color);
+    fill(x, y, 1, h, (u32)color);
+    fill(x + w - 1, y, 1, h, (u32)color);
+}
+void k_gui_clear(i64 color, const char *file, int line) { need(file, line); fill(0, 0, width, height, (u32)color); }
 void k_gui_line(i64 x0, i64 y0, i64 x1, i64 y1, i64 color, const char *file, int line) {
     need(file, line);
     sane(x0, y0, file, line);
@@ -139,24 +178,113 @@ void k_gui_line(i64 x0, i64 y0, i64 x1, i64 y1, i64 color, const char *file, int
         if (e <= dx) err += dx, y += sy;
     }
 }
+static void triangle_edge(i64 ax, i64 ay, i64 bx, i64 by, i64 y, i64 *low, i64 *high) {
+    if (y < (ay < by ? ay : by) || y > (ay > by ? ay : by)) return;
+    i64 a = ax, b = bx; /* a flat edge covers both ends */
+    if (ay != by) a = b = ax + (bx - ax) * (y - ay) / (by - ay);
+    if (a < *low) *low = a;
+    if (b < *low) *low = b;
+    if (a > *high) *high = a;
+    if (b > *high) *high = b;
+}
+/* Filled triangle. */
+void k_gui_triangle(i64 x0, i64 y0, i64 x1, i64 y1, i64 x2, i64 y2, i64 color, const char *file, int line) {
+    need(file, line);
+    sane(x0, y0, file, line);
+    sane(x1, y1, file, line);
+    sane(x2, y2, file, line);
+    for (i64 y = 0; y < height; y++) {
+        i64 low = 1000000, high = -1000000;
+        triangle_edge(x0, y0, x1, y1, y, &low, &high);
+        triangle_edge(x1, y1, x2, y2, y, &low, &high);
+        triangle_edge(x2, y2, x0, y0, y, &low, &high);
+        if (low <= high) span(low, high + 1, y, (u32)color);
+    }
+}
+static int radius_of(i64 cx, i64 cy, i64 r, const char *file, int line) {
+    sane(cx, cy, file, line);
+    if (r < 0 || r > 2000) py_fail("ValueError", "radius must be 0 to 2000", file, line);
+    return (int)r;
+}
 /* Filled circle. */
 void k_gui_circle(i64 cx, i64 cy, i64 r, i64 color, const char *file, int line) {
     need(file, line);
-    sane(cx, cy, file, line);
-    if (r < 0 || r > 2000) py_fail("ValueError", "radius must be 0 to 2000", file, line);
-    int n = (int)r;
-    for (int y = -n; y <= n; y++)
-        for (int x = -n; x <= n; x++)
-            if (x * x + y * y <= n * n) dot(cx + x, cy + y, (u32)color);
+    int n = radius_of(cx, cy, r, file, line);
+    for (int y = -n, x = 0; y <= n; y++) {
+        while (x * x + y * y <= n * n) x++;
+        while (x * x + y * y > n * n) x--;
+        span(cx - x, cx + x + 1, cy + y, (u32)color);
+    }
 }
-void k_gui_text(i64 x, i64 y, const Str *s, i64 color, const char *file, int line) {
+/* The outline of a circle. */
+void k_gui_ring(i64 cx, i64 cy, i64 r, i64 color, const char *file, int line) {
+    need(file, line);
+    int x = radius_of(cx, cy, r, file, line), y = 0, err = 1 - x;
+    while (x >= y) {
+        for (int i = 0; i < 8; i++) {
+            int a = i & 4 ? y : x, b = i & 4 ? x : y;
+            dot(cx + (i & 1 ? -a : a), cy + (i & 2 ? -b : b), (u32)color);
+        }
+        y++;
+        if (err < 0) err += 2 * y + 1;
+        else x--, err += 2 * (y - x) + 1;
+    }
+}
+void k_gui_text(i64 x, i64 y, const Str *s, i64 color, i64 scale, const char *file, int line) {
     need(file, line);
     sane(x, y, file, line);
-    for (i64 i = 0; i < s->len; i++)
-        for (int r = 0; r < 16; r++) {
-            u8 bits = font[(u8)s->data[i] * 32 + r];
-            for (int c = 0; c < 8; c++) if (bits & (0x80 >> c)) dot(x + i * 8 + c, y + r, (u32)color);
-        }
+    int k = scale_of(scale, file, line);
+    i64 at = x;
+    for (i64 i = 0; i < s->len; i++) {
+        if (s->data[i] == '\n') { at = x; y += 16 * k; continue; }
+        if (at < width && y < height)
+            for (int r = 0; r < 16; r++) {
+                u8 bits = font[(u8)s->data[i] * 32 + r];
+                for (int c = 0; c < 8; c++) if (bits & (0x80 >> c)) fill(at + c * k, y + r * k, k, k, (u32)color);
+            }
+        at += 8 * k;
+    }
+}
+/* How wide text() draws the longest line. */
+i64 k_gui_text_width(const Str *s, i64 scale, const char *file, int line) {
+    int k = scale_of(scale, file, line);
+    i64 longest = 0, n = 0;
+    for (i64 i = 0; i < s->len; i++) {
+        n = s->data[i] == '\n' ? 0 : n + 1;
+        if (n > longest) longest = n;
+    }
+    return longest * 8 * k;
+}
+/* A picture written as rows of characters: spaces and dots are see-through. */
+void k_gui_sprite(i64 x, i64 y, const List *rows, i64 color, i64 scale, const char *file, int line) {
+    need(file, line);
+    sane(x, y, file, line);
+    int k = scale_of(scale, file, line);
+    for (i64 r = 0; r < rows->len && y + r * k < height; r++) {
+        const Str *row = (const Str *)(__UINTPTR_TYPE__)rows->items[r];
+        for (i64 c = 0; c < row->len && x + c * k < width; c++)
+            if (row->data[c] != ' ' && row->data[c] != '.') fill(x + c * k, y + r * k, k, k, (u32)color);
+    }
+}
+static u32 le32(const u8 *p) { return p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24; }
+/* Draws a 24 or 32 bit uncompressed BMP file. */
+void k_gui_image(i64 x, i64 y, const Str *path, const char *file, int line) {
+    need(file, line);
+    sane(x, y, file, line);
+    const Str *data = k_fs_read(path, file, line);
+    const u8 *d = (const u8 *)data->data;
+    if (data->len < 54 || d[0] != 'B' || d[1] != 'M') py_fail("ValueError", "not a BMP file", file, line);
+    u32 start = le32(d + 10), packed = le32(d + 30), bytes = d[28] / 8;
+    int w = (int)le32(d + 18), h = (int)le32(d + 22), bottom_up = h > 0;
+    if (h < 0) h = -h;
+    if ((bytes != 3 && bytes != 4) || d[29] || (packed && !(packed == 3 && bytes == 4)) || w < 1 || h < 1 || w > 8192 || h > 8192)
+        py_fail("ValueError", "only 24 or 32 bit uncompressed BMP is supported", file, line);
+    u32 stride = (w * bytes + 3) & ~3u;
+    if (start > (u64)data->len || (u64)stride * h > (u64)data->len - start) py_fail("ValueError", "BMP file is cut short", file, line);
+    for (int r = 0; r < h; r++) {
+        const u8 *p = d + start + (u64)stride * (bottom_up ? h - 1 - r : r);
+        for (int c = 0; c < w; c++, p += bytes) dot(x + c, y + r, p[0] | p[1] << 8 | p[2] << 16);
+    }
 }
 i64 k_gui_width(const char *file, int line) { need(file, line); return width; }
 i64 k_gui_height(const char *file, int line) { need(file, line); return height; }

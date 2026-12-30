@@ -89,9 +89,13 @@ const Str *py_join(const Str *sep, const List *l, const char *file, int line);
 
 /* ----- numbers ----- */
 const Str *py_str_int(i64 v, const char *file, int line);
+/* The rest of an f-string format: flags 1 = thousands commas, 2 = show '+'. */
+const Str *py_format(const Str *s, int width, char fill, char align, int flags, const char *file, int line);
 const Str *py_str_float(double v, const char *file, int line);
 const Str *py_fixed(double v, int places, const char *file, int line);
 i64 py_int_str(const Str *s, const char *file, int line);
+i64 py_int_base(const Str *s, i64 base, const char *file, int line);
+const Str *py_radix(i64 v, int base, const char *file, int line);
 double py_float_str(const Str *s, const char *file, int line);
 i64 py_int_float(double v, const char *file, int line);
 i64 py_round(double v, const char *file, int line);
@@ -147,6 +151,7 @@ void hw_clear(void);
 void hw_color(int fg, int bg);
 void hw_goto(int x, int y);
 void hw_cursor(_Bool visible);
+void hw_typing(int delta); /* input() started (+1) or finished (-1) */
 int hw_column(void);
 int hw_row(void);
 extern void (*py_before_crash)(void);
@@ -202,7 +207,15 @@ void k_gui_pixel(i64 x, i64 y, i64 color, const char *file, int line);
 void k_gui_rect(i64 x, i64 y, i64 w, i64 h, i64 color, const char *file, int line);
 void k_gui_line(i64 x0, i64 y0, i64 x1, i64 y1, i64 color, const char *file, int line);
 void k_gui_circle(i64 x, i64 y, i64 r, i64 color, const char *file, int line);
-void k_gui_text(i64 x, i64 y, const Str *s, i64 color, const char *file, int line);
+void k_gui_text(i64 x, i64 y, const Str *s, i64 color, i64 scale, const char *file, int line);
+i64 k_gui_text_width(const Str *s, i64 scale, const char *file, int line);
+i64 k_gui_get(i64 x, i64 y, const char *file, int line);
+i64 k_gui_rgb(i64 r, i64 g, i64 b, const char *file, int line);
+void k_gui_frame(i64 x, i64 y, i64 w, i64 h, i64 color, const char *file, int line);
+void k_gui_triangle(i64 x0, i64 y0, i64 x1, i64 y1, i64 x2, i64 y2, i64 color, const char *file, int line);
+void k_gui_ring(i64 x, i64 y, i64 r, i64 color, const char *file, int line);
+void k_gui_sprite(i64 x, i64 y, const List *rows, i64 color, i64 scale, const char *file, int line);
+void k_gui_image(i64 x, i64 y, const Str *path, const char *file, int line);
 void k_gui_show(const char *file, int line);
 i64 k_gui_width(const char *file, int line);
 i64 k_gui_height(const char *file, int line);

@@ -214,6 +214,11 @@ fn names_in(e: &Expr, out: &mut BTreeSet<String>) {
             l.generators.iter().for_each(|g| go(&g.iter));
             l.generators.iter().flat_map(|g| &g.ifs).for_each(go);
         }
+        Expr::GeneratorExp(l) => {
+            go(&l.elt);
+            l.generators.iter().for_each(|g| go(&g.iter));
+            l.generators.iter().flat_map(|g| &g.ifs).for_each(go);
+        }
         Expr::ListComp(l) => {
             go(&l.elt);
             l.generators.iter().for_each(|g| go(&g.iter));
@@ -1319,10 +1324,24 @@ impl<'a> Compiler<'a> {
                     b.line(format!("for (i64 {i} = {start}; ({step}) > 0 ? {i} < {stop} : {i} > {stop}; {i} = py_add({i}, {step}, {place})) {{"));
                     return Ok(vec![val(i, INT)]);
                 }
-                Some("enumerate") if c.args.len() == 1 => {
+                Some("enumerate") if matches!(c.args.len() + c.keywords.len(), 1 | 2) && !c.args.is_empty() => {
+                    let start = match c.args.get(1).or_else(|| c.keywords.iter().find(|k| k.arg.as_deref() == Some("start")).map(|k| &k.value)) {
+                        Some(node) => {
+                            let v = self.expr(b, node)?;
+                            self.unify(m, node, INT, v.ty)?;
+                            Some(v.c)
+                        }
+                        None if c.keywords.is_empty() => None,
+                        None => return Err(self.err(m, iter, "TypeError", "enumerate() takes only `start`")),
+                    };
+                    let first = start.map(|s| self.value(b, INT, s));
                     let v = self.expr(b, &c.args[0])?;
                     let items = self.over(b, &c.args[0], v, &i)?;
-                    return Ok(vec![val(i, INT), items]);
+                    let index = match first {
+                        Some(f) => self.value(b, INT, format!("{i} + {}", f.c)),
+                        None => val(i, INT),
+                    };
+                    return Ok(vec![index, items]);
                 }
                 _ => {}
             }
@@ -1978,6 +1997,11 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(dict)
             }
+            // `sum(x for x in y)`: built as a list, which gives the same answers.
+            Expr::GeneratorExp(g) => {
+                let list = ast::ExprListComp { range: g.range, elt: g.elt.clone(), generators: g.generators.clone() };
+                self.expr(b, &Expr::ListComp(list))
+            }
             Expr::ListComp(l) => {
                 let key = self.scoped(b, e, "comp");
                 let elem = self.t.var(format!("{key}e"));
@@ -2040,15 +2064,40 @@ impl<'a> Compiler<'a> {
                                         Expr::JoinedStr(s) => s.values.iter().filter_map(literal_str).collect::<String>(),
                                         other => literal_str(other).unwrap_or_default().to_string(),
                                     };
-                                    let places = text.strip_prefix('.').and_then(|t| t.strip_suffix('f')).and_then(|t| t.parse::<u8>().ok());
-                                    let Some(places) = places.filter(|p| *p <= 15) else {
-                                        return Err(self.err(m, e, "SyntaxError", "only formats like {x:.2f} are supported yet"));
+                                    let Some(spec) = Spec::parse(&text) else {
+                                        return Err(self.err(m, e, "SyntaxError", format!("the format `{text}` is not supported")));
                                     };
-                                    let v = match self.kind(b, e, v.ty)? {
-                                        K::Var => val("0", FLOAT),
-                                        _ => self.coerce(b, e, v, FLOAT)?,
+                                    let kind = self.kind(b, e, v.ty)?;
+                                    let number = matches!(kind, K::Int | K::Float | K::Bool | K::Var);
+                                    if !number && (spec.places.is_some() || spec.comma || spec.sign || spec.align == b'=') {
+                                        return Err(self.err(m, e, "ValueError", format!("the format `{text}` needs a number")));
+                                    }
+                                    let text = match spec.places {
+                                        Some(places) => {
+                                            let v = match kind {
+                                                K::Var => val("0", FLOAT),
+                                                _ => self.coerce(b, e, v, FLOAT)?,
+                                            };
+                                            self.value(b, STR, format!("py_fixed({}, {places}, {place})", v.c))
+                                        }
+                                        // With a format, True and False are shown as 1 and 0.
+                                        None if kind == K::Bool => {
+                                            let v = self.value(b, INT, v.c);
+                                            self.to_str(b, e, v)?
+                                        }
+                                        None => self.to_str(b, e, v)?,
                                     };
-                                    self.value(b, STR, format!("py_fixed({}, {places}, {place})", v.c))
+                                    let align = match spec.align {
+                                        0 if number => b'>',
+                                        0 => b'<',
+                                        a => a,
+                                    };
+                                    if spec.width == 0 && !spec.comma && !spec.sign {
+                                        text
+                                    } else {
+                                        let flags = spec.comma as u8 | (spec.sign as u8) << 1;
+                                        self.value(b, STR, format!("py_format({}, {}, {}, {align}, {flags}, {place})", text.c, spec.width, spec.fill))
+                                    }
                                 }
                             }
                         }
@@ -2664,7 +2713,19 @@ impl<'a> Compiler<'a> {
             "kernel.gui.rect" => ("k_gui_rect", &[("x", INT, ""), ("y", INT, ""), ("width", INT, ""), ("height", INT, ""), ("color", INT, "")], NONE),
             "kernel.gui.line" => ("k_gui_line", &[("x0", INT, ""), ("y0", INT, ""), ("x1", INT, ""), ("y1", INT, ""), ("color", INT, "")], NONE),
             "kernel.gui.circle" => ("k_gui_circle", &[("x", INT, ""), ("y", INT, ""), ("radius", INT, ""), ("color", INT, "")], NONE),
-            "kernel.gui.text" => ("k_gui_text", &[("x", INT, ""), ("y", INT, ""), ("text", STR, ""), ("color", INT, "16777215")], NONE),
+            "kernel.gui.text" => ("k_gui_text", &[("x", INT, ""), ("y", INT, ""), ("text", STR, ""), ("color", INT, "16777215"), ("scale", INT, "1")], NONE),
+            "kernel.gui.text_width" => ("k_gui_text_width", &[("text", STR, ""), ("scale", INT, "1")], INT),
+            "kernel.gui.get" => ("k_gui_get", &[("x", INT, ""), ("y", INT, "")], INT),
+            "kernel.gui.rgb" => ("k_gui_rgb", &[("r", INT, ""), ("g", INT, ""), ("b", INT, "")], INT),
+            "kernel.gui.frame" => ("k_gui_frame", &[("x", INT, ""), ("y", INT, ""), ("width", INT, ""), ("height", INT, ""), ("color", INT, "")], NONE),
+            "kernel.gui.triangle" => ("k_gui_triangle", &[("x0", INT, ""), ("y0", INT, ""), ("x1", INT, ""), ("y1", INT, ""), ("x2", INT, ""), ("y2", INT, ""), ("color", INT, "")], NONE),
+            "kernel.gui.ring" => ("k_gui_ring", &[("x", INT, ""), ("y", INT, ""), ("radius", INT, ""), ("color", INT, "")], NONE),
+            "kernel.gui.image" => ("k_gui_image", &[("x", INT, ""), ("y", INT, ""), ("path", STR, "")], NONE),
+            // A list type cannot sit in a constant table.
+            "kernel.gui.sprite" => {
+                let rows: P = Box::leak(Box::new([("x", INT, ""), ("y", INT, ""), ("rows", strs, ""), ("color", INT, "16777215"), ("scale", INT, "1")]));
+                ("k_gui_sprite", rows, NONE)
+            }
             "kernel.gui.width" => ("k_gui_width", NONE_, INT),
             "kernel.gui.height" => ("k_gui_height", NONE_, INT),
             _ => return Err(self.err(b.m, e, "AttributeError", format!("`{path}` does not exist"))),
@@ -3164,12 +3225,15 @@ impl<'a> Compiler<'a> {
 
         let args = self.args(b, c)?;
         let (lo, hi) = match name {
+            "divmod" | "pow" => (2, 2),
+            "any" | "all" | "reversed" | "hex" | "bin" => (1, 1),
             "tuple" => return Err(self.err(m, e, "TypeError", "write a tuple as (a, b); tuple() is not supported")),
             "input" => (0, 1),
             "open" | "round" => (1, 2),
             "run" => (1, 1),
             "min" | "max" => (1, 16),
-            "len" | "str" | "int" | "float" | "bool" | "abs" | "ord" | "chr" | "sum" => (1, 1),
+            "int" => (1, 2),
+            "len" | "str" | "float" | "bool" | "abs" | "ord" | "chr" | "sum" => (1, 1),
             "eval" | "exec" => return Err(self.err(m, e, "SyntaxError", format!("{name}() is not supported"))),
             _ => return Err(self.err(m, e, "NameError", format!("name `{name}` is not defined (or this built-in is not supported yet)"))),
         };
@@ -3178,6 +3242,52 @@ impl<'a> Compiler<'a> {
         }
         let first = args.first().cloned().unwrap_or_else(|| val("0", NONE));
         match name {
+            "divmod" => {
+                let q = self.binop(b, e, ast::Operator::FloorDiv, first.clone(), args[1].clone())?;
+                let r = self.binop(b, e, ast::Operator::Mod, first, args[1].clone())?;
+                let key = self.scoped(b, e, "divmod");
+                let items = vec![q.ty, r.ty];
+                let ty = self.t.tuple(key, items);
+                let tuple = self.value(b, ty, format!("py_list({place})"));
+                for v in [q, r] {
+                    let slot = self.slot(&v);
+                    b.line(format!("py_append({}, {slot}, {place});", tuple.c));
+                }
+                Ok(tuple)
+            }
+            "pow" => self.binop(b, e, ast::Operator::Pow, first, args[1].clone()),
+            "hex" | "bin" => {
+                let v = self.coerce(b, e, first, INT)?;
+                let base = if name == "hex" { 16 } else { 2 };
+                Ok(self.value(b, STR, format!("py_radix({}, {base}, {place})", v.c)))
+            }
+            "int" if args.len() == 2 => {
+                self.unify(m, e, STR, first.ty)?;
+                let base = self.coerce(b, e, args[1].clone(), INT)?;
+                Ok(self.value(b, INT, format!("py_int_base({}, {}, {place})", first.c, base.c)))
+            }
+            "any" | "all" | "reversed" => {
+                let list = self.collect(b, &c.args[0], first)?;
+                let elem = match self.kind(b, e, list.ty)? {
+                    K::List(x) => x,
+                    K::Var => return Ok(self.later(b, e)),
+                    _ => return Err(self.err(m, e, "TypeError", format!("{name}() needs something to loop over"))),
+                };
+                if name == "reversed" {
+                    return Ok(self.value(b, list.ty, format!("py_list_step({}, 0, 0, -1, 0, {place})", list.c)));
+                }
+                let all = name == "all";
+                let found = self.value(b, BOOL, if all { "1" } else { "0" }.to_string());
+                let i = self.value(b, INT, "0".to_string());
+                b.line(format!("for (; {0} < ({1})->len; {0}++) {{", i.c, list.c));
+                let raw = self.unslot(&format!("({})->items[{}]", list.c, i.c), elem);
+                let item = self.value(b, elem, raw);
+                let truth = self.truth(&item);
+                let stop = if all { format!("!{truth}") } else { truth };
+                b.line(format!("if ({stop}) {{ {} = {}; break; }}", found.c, !all as u8));
+                b.line("}".to_string());
+                Ok(found)
+            }
             "input" => {
                 self.uses.insert("input");
                 let prompt = if args.is_empty() { self.string(b, e, "")? } else { first };
@@ -3455,4 +3565,52 @@ pub fn compile(p: &Project) -> Result<Output> {
     }
     c.strict = true;
     c.pass()
+}
+
+/// `[[fill]align][+][0][width][,][.places][f|d]`, the common part of Python's format specs.
+struct Spec {
+    fill: u8,
+    /// `<`, `>`, `^`, `=` (padding after the sign) or 0 for the value's own side.
+    align: u8,
+    sign: bool,
+    width: u32,
+    comma: bool,
+    places: Option<u8>,
+}
+
+impl Spec {
+    fn parse(text: &str) -> Option<Spec> {
+        let mut t = text.as_bytes();
+        let mut spec = Spec { fill: b' ', align: 0, sign: false, width: 0, comma: false, places: None };
+        let side = |c: &u8| b"<>^".contains(c);
+        if t.len() > 1 && side(&t[1]) && t[0].is_ascii() {
+            (spec.fill, spec.align) = (t[0], t[1]);
+            t = &t[2..];
+        } else if t.first().map_or(false, side) {
+            spec.align = t[0];
+            t = &t[1..];
+        }
+        let take = |t: &mut &[u8], c: u8| t.first() == Some(&c) && { *t = &t[1..]; true };
+        let digits = |t: &mut &[u8]| {
+            let n = t.iter().take_while(|c| c.is_ascii_digit()).count();
+            let value = std::str::from_utf8(&t[..n]).ok()?.parse::<u32>().ok();
+            *t = &t[n..];
+            value
+        };
+        spec.sign = take(&mut t, b'+');
+        if take(&mut t, b'0') && spec.align == 0 {
+            (spec.fill, spec.align) = (b'0', b'=');
+        }
+        spec.width = digits(&mut t).unwrap_or(0);
+        spec.comma = take(&mut t, b',');
+        if take(&mut t, b'.') {
+            spec.places = Some(u8::try_from(digits(&mut t)?).ok().filter(|p| *p <= 15)?);
+            if !take(&mut t, b'f') {
+                return None;
+            }
+        } else {
+            take(&mut t, b'd');
+        }
+        (t.is_empty() && spec.width <= 1000).then_some(spec)
+    }
 }

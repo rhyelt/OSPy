@@ -29,8 +29,9 @@ void k_sound_play(const Str *path, const char *file, int line) {
     if (size < 44 || le32(wav) != 0x46464952 || le32(wav + 8) != 0x45564157) py_fail("ValueError", "not a WAV file", file, line);
     while (at + 8 <= (u32)size) {
         u32 id = le32(wav + at), n = le32(wav + at + 4);
-        if (id == 0x20746D66) { channels = wav[at + 10]; rate = le32(wav + at + 12); bits = wav[at + 22]; }
+        if (id == 0x20746D66 && at + 24 <= (u32)size) { channels = wav[at + 10]; rate = le32(wav + at + 12); bits = wav[at + 22]; }
         if (id == 0x61746164) { data = at + 8; bytes = n > size - data ? size - data : n; break; }
+        if (n > size - at - 8) break; /* a length past the end would wrap around */
         at += 8 + n + (n & 1);
     }
     if (bits != 16 || channels < 1 || channels > 2 || !data || rate < 8000 || rate > 48000)

@@ -1,5 +1,6 @@
 mod build;
 mod compile;
+mod elf;
 mod error;
 mod project;
 mod types;

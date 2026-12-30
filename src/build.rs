@@ -2,7 +2,7 @@
 //! and disk image.
 
 use crate::error::{Error, Result};
-use crate::{compile, project};
+use crate::{compile, elf, project};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -248,6 +248,10 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
         link(&objects)?;
     }
 
+    let mut image = fs::read(&kernel).map_err(io(&kernel))?;
+    elf::strip(&mut image).ok_or_else(|| fail("the linker made a bad kernel"))?;
+    write(&kernel, &image)?;
+
     let kernel_modules = if p.kernel.is_empty() {
         "core only".to_string()
     } else {
@@ -266,7 +270,7 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     }
 
     let iso = out.join(format!("{name}.iso"));
-    make_iso(&work, cache.as_deref(), &iso)?;
+    make_iso(&work, cache.as_deref(), &image, &iso)?;
 
     let mut report = format!("Built {} ({arch})\n{summary}", iso.display());
     let mut qemu = format!("qemu-system-x86_64 -cdrom {}", iso.display());
@@ -284,61 +288,63 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     Ok(report)
 }
 
-/// The bootable CD. GRUB's part never changes, so it is made once and only the
-/// kernel is swapped in afterwards.
-fn make_iso(work: &Path, cache: Option<&Path>, iso: &Path) -> Result<()> {
+/// The bootable CD. GRUB's part never changes, so it is made once around an
+/// empty space and each kernel is written straight into that space.
+fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path) -> Result<()> {
     const MENU: &str = "set timeout=0\nset default=0\nmenuentry \"ospy\" {\n  set gfxpayload=text\n  multiboot2 /boot/kernel.elf\n  boot\n}\n";
+    const MARK: &[u8] = b"ospy: the kernel is written here";
     // Fedora and others call it grub2-mkrescue.
     let mkrescue = if program_path("grub-mkrescue").is_some() { "grub-mkrescue" } else { "grub2-mkrescue" };
-    let template = cache.map(|c| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        MENU.hash(&mut h);
-        stamp(mkrescue, &mut h);
-        c.join(format!("{:016x}.iso", h.finish()))
-    });
-    if let Some(template) = template.as_deref().filter(|t| t.is_file()) {
-        let _ = fs::remove_file(iso);
-        let swapped = run(Command::new("xorriso")
-            .arg("-indev")
-            .arg(template)
-            .arg("-outdev")
-            .arg(iso)
-            .args(["-boot_image", "any", "replay", "-map"])
-            .arg(work.join("iso/boot/kernel.elf"))
-            .arg("/boot/kernel.elf"));
-        if swapped.is_ok() {
-            return Ok(());
-        }
-    }
-    write(&work.join("iso/boot/grub/grub.cfg"), MENU)?;
-    // Only what the one menu entry needs: the full GRUB is over 30 MB.
-    run(Command::new(mkrescue)
-        .args(["--install-modules=multiboot2 normal", "--locales=", "--fonts=", "--themes="])
-        .arg("-o")
-        .arg(iso)
-        .arg(work.join("iso")))?;
-    if let Some(template) = template {
+    // The kernel boots through BIOS only; leaving out the EFI files makes the CD 7 times smaller.
+    let bios = ["/usr/lib/grub/i386-pc", "/usr/share/grub2/i386-pc", "/usr/lib/grub2/i386-pc"].into_iter().find(|d| Path::new(d).is_dir());
+    let space = kernel.len().next_power_of_two().max(64 * 1024);
+
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (MENU, bios, space, 2).hash(&mut h);
+    stamp(mkrescue, &mut h);
+    let template = cache.unwrap_or(work).join(format!("{:016x}.iso", h.finish()));
+    if !template.is_file() {
+        write(&work.join("iso/boot/grub/grub.cfg"), MENU)?;
+        let mut blank = MARK.to_vec();
+        blank.resize(space, 0);
+        write(&work.join("iso/boot/kernel.elf"), blank)?;
+        // Through a temporary name, so another build never sees half a file.
         let tmp = template.with_extension(format!("{}", std::process::id()));
-        if fs::copy(iso, &tmp).is_ok() {
-            let _ = fs::rename(tmp, template);
+        let mut command = Command::new(mkrescue);
+        if let Some(bios) = bios {
+            command.args(["-d", bios]);
         }
+        // Only what the one menu entry needs.
+        command
+            .args(["--install-modules=multiboot2 normal part_acorn part_amiga part_apple part_bsd part_dfly part_dvh part_gpt part_msdos part_plan part_sun part_sunpc", "--locales=", "--fonts=", "--themes=", "-o"])
+            .arg(&tmp)
+            .arg(work.join("iso"));
+        run(&mut command)?;
+        fs::rename(&tmp, &template).map_err(io(&template))?;
     }
-    Ok(())
+    let mut image = fs::read(&template).map_err(io(&template))?;
+    // Files start on 2048 byte boundaries.
+    let at = (0..image.len().saturating_sub(space))
+        .step_by(2048)
+        .find(|&at| image[at..].starts_with(MARK))
+        .ok_or_else(|| fail(format!("{} is damaged; delete it and build again", template.display())))?;
+    image[at..at + space].fill(0);
+    image[at..at + kernel.len()].copy_from_slice(kernel);
+    write(iso, image)
 }
 
 /// Links every Python file as a program that `run()` can load: it sits in its own
 /// slot of the program area and calls into the running kernel by address.
 fn programs(work: &Path, kernel: &Path, slots: &[(u64, u64)], id: u32) -> Result<Vec<Vec<u8>>> {
-    let symbols = run(Command::new("llvm-nm").args(["--defined-only", "--extern-only"]).arg(kernel))?;
+    let linked = fs::read(kernel).map_err(io(kernel))?;
+    let symbols = elf::symbols(&linked).ok_or_else(|| fail("cannot read the kernel's symbols"))?;
     let mut provide = String::new();
     let mut start = None;
-    for line in String::from_utf8_lossy(&symbols).lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(addr), Some(_), Some(symbol)) = (parts.next(), parts.next(), parts.next()) else { continue };
+    for (symbol, addr) in symbols {
         if symbol == "_prog_start" {
-            start = u64::from_str_radix(addr, 16).ok();
+            start = Some(addr);
         }
-        provide.push_str(&format!("PROVIDE({symbol} = 0x{addr});\n"));
+        provide.push_str(&format!("PROVIDE({symbol} = 0x{addr:x});\n"));
     }
     let start = start.ok_or_else(|| fail("no program area in the kernel"))?;
     write(&work.join("symbols.ld"), provide)?;

@@ -47,15 +47,23 @@ static void drain(void) {
     }
 }
 
+/* kernel.tasks has stacks of its own, outside the roots. */
+__attribute__((weak)) const u8 *py_scan_tasks(const u8 *here, void (*each)(const u8 *, const u8 *)) {
+    (void)here; (void)each;
+    return 0;
+}
+
 static void collect(void) {
     Ctx regs;
     py_setjmp(regs); /* puts callee-saved registers on the stack, which lives in .bss */
     scan((const u8 *)regs, (const u8 *)regs + sizeof regs);
     /* The part of the main stack below here is dead; old pointers there would keep garbage alive. */
     const u8 *here = (const u8 *)regs;
-    if (here > py_stack && here < py_stack + (1 << 20)) {
+    const u8 *low = py_scan_tasks(here, scan); /* how deep the main stack is, if a task is running */
+    if (here > py_stack && here < py_stack + (1 << 20)) low = here;
+    if (low) {
         scan(_roots_start, py_stack);
-        scan(here, _roots_end);
+        scan(low, _roots_end);
     } else scan(_roots_start, _roots_end);
     drain();
     while (overflowed) {

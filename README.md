@@ -21,16 +21,17 @@ The ISO goes to `<folder>-build/` next to the project; the build prints the QEMU
   With it, they are on a disk image, which the VM needs attached.
 - Hidden files and folders, `__pycache__`, `node_modules`, `target` and `*-build` are left out.
 
-Needs: `clang`, `ld.lld`, `llvm-nm`, `grub-mkrescue`, `xorriso`, and `mtools` (for `kernel.filesys.type`).
+Needs: `clang`, `ld.lld`, `grub-mkrescue`, `xorriso`, and `mtools` (for `kernel.filesys.type`).
 
 ## Language
 - `int` (64-bit), `float`, `bool`, `str`, `list`, `dict`, `set`, tuples and unpacking.
 - Functions with default and keyword arguments, `lambda`, and functions passed as values.
 - Classes with single inheritance, `super()` and `isinstance()`.
 - `None` for objects (`Optional[Node]`, `Node | None`), with `is None` and `is not None`: linked lists and trees work.
-- f-strings (`{x:.2f}`), list, set and dict comprehensions, slicing.
+- f-strings (`{x:.2f}`, `{x:>8}`, `{x:03}`, `{x:,}`), list, set and dict comprehensions, slicing.
 - `try`/`except`/`finally`, `raise`, `assert`, `with`.
 - Imports across files and folders.
+- `any`, `all`, `divmod`, `pow`, `reversed`, `hex`, `bin`, `int(text, base)` and the usual built-ins.
 
 Types are inferred; a variable or parameter keeps one type. Memory is garbage collected (48 MiB heap).
 

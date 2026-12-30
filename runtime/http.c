@@ -11,7 +11,8 @@ typedef struct { u64 addr; u16 len; u8 csum, cmd, status, css; u16 special; } Tx
 typedef struct { u64 addr; u16 len, csum; u8 status, errors; u16 special; } Rx;
 static volatile Tx tx[RING] __attribute__((aligned(16)));
 static volatile Rx rx[RING] __attribute__((aligned(16)));
-static u8 txbuf[RING][2048], rxbuf[RING][2048];
+/* Packet buffers hold nothing the collector needs to look at. */
+__attribute__((section(".heap"))) static u8 txbuf[RING][2048], rxbuf[RING][2048];
 static volatile u32 *regs;
 static u32 txat, rxat;
 static u8 mac[6], gw_mac[6];
@@ -251,6 +252,7 @@ static const Str *request(const char *method, const Str *url, const Str *body, c
         if (get16(t) != tcp.port || get16(t + 2) != tcp.local) continue;
         if (t[13] & 4) py_fail("ConnectionError", "connection reset", file, line);
         u32 head = (t[12] >> 4) * 4, size = len - head, seq = get32(t + 4);
+        if (len < 20 || head < 20 || head > len) continue;
         if (!acked && (t[13] & 0x10) && get32(t + 8) == tcp.seq + q->len) { acked = 1; tcp.seq += q->len; }
         if (seq == tcp.ack) {
             if (n + size > cap) {

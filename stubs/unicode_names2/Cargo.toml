@@ -1,0 +1,9 @@
+# Stands in for the real crate, whose build step costs more than the rest of
+# the parser. Only "\N{...}" string escapes need it.
+[package]
+name = "unicode_names2"
+version = "1.3.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]

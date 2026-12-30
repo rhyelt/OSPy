@@ -42,6 +42,8 @@ Text screen, 80 by 25.
 `clear()`, `color(fg, bg="black")`, `move(x, y)`, `put(x, y, text)`, `x()`, `y()`, `width()`, `height()`,
 `cursor(visible)`
 
+The cursor is hidden except while `input()` waits; `cursor(True)` keeps it showing.
+
 Colors: `black`, `blue`, `green`, `cyan`, `red`, `magenta`, `brown`, `lightgray`, `gray`, `lightblue`,
 `lightgreen`, `lightcyan`, `lightred`, `pink`, `yellow`, `white`.
 
@@ -50,7 +52,13 @@ Pixel graphics. Colors are numbers such as `0xFF0000`. Drawing appears when you 
 
 `start(width=800, height=600)`, `stop()`, `show()`, `clear(color=0)`, `pixel(x, y, color)`,
 `rect(x, y, width, height, color)`, `line(x0, y0, x1, y1, color)`, `circle(x, y, radius, color)`,
-`text(x, y, text, color=0xFFFFFF)`, `width()`, `height()`, `fps(limit)`
+`text(x, y, text, color=0xFFFFFF, scale=1)`, `width()`, `height()`, `fps(limit)`
+
+- `frame(x, y, width, height, color)` and `ring(x, y, radius, color)`: outlines.
+- `triangle(x0, y0, x1, y1, x2, y2, color)`: filled.
+- `sprite(x, y, rows, color=0xFFFFFF, scale=1)`: draws a list of strings; spaces and dots are see-through.
+- `image(x, y, path)`: a 24 or 32 bit uncompressed BMP file from the OS folder.
+- `rgb(r, g, b)`, `get(x, y)`, `text_width(text, scale=1)`.
 
 `show()` waits so that at most 60 frames a second are drawn (`fps(30)` to change, `fps(0)` for no limit)
 and writes only what changed. The CPU sleeps while waiting.

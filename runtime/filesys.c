@@ -15,12 +15,68 @@ static int wait_disk(int data) {
     return 0;
 }
 
-static int transfer(u32 lba, u32 count, u8 *data, int writing) {
-    if (!wait_disk(0)) return 0;
+static void command(u32 lba, u32 count, u8 code) {
     outb(0x1F6, 0xE0 | ((lba >> 24) & 15));
     outb(0x1F2, count);
     outb(0x1F3, lba); outb(0x1F4, lba >> 8); outb(0x1F5, lba >> 16);
-    outb(0x1F7, writing ? 0x30 : 0x20);
+    outb(0x1F7, code);
+}
+
+/* With a bus-mastering controller the card moves a whole run of sectors itself.
+   It goes through one buffer. A single piece may not cross a 64 KiB boundary, so
+   the buffer is handed over in two parts. */
+__attribute__((section(".heap"), aligned(4096))) static u8 bounce[65536];
+static struct { u32 addr, size_and_end; } prd[2] __attribute__((aligned(16)));
+static u16 dma; /* the controller's ports, or 0 */
+
+static void dma_init(void) {
+    for (u32 a = 0x80000000; a < 0x80000000 + (32 << 11); a += 0x100) {
+        if (pci_read(a, 8) >> 16 != 0x0101) continue; /* class: IDE */
+        u32 bar = pci_read(a, 0x20);
+        if (!(bar & 1)) continue;
+        u32 config = pci_read(a, 4);
+        outl(0xCF8, a | 4);
+        outl(0xCFC, (config & 0xFFFF) | 5);
+        dma = bar & ~3;
+        return;
+    }
+}
+
+static int transfer_dma(u32 lba, u32 count, u8 *data, int writing) {
+    u32 bytes = count * 512;
+    u8 direction = writing ? 0 : 8;
+    if (writing) memcpy(bounce, data, bytes);
+    u32 at = (u32)(__UINTPTR_TYPE__)bounce, first = 0x10000 - (at & 0xFFFF);
+    if (first > bytes) first = bytes;
+    /* A size of 0 means 64 KiB; the top bit marks the last part. */
+    prd[0].addr = at;
+    prd[0].size_and_end = (first & 0xFFFF) | (first == bytes ? 0x80000000 : 0);
+    prd[1].addr = at + first;
+    prd[1].size_and_end = ((bytes - first) & 0xFFFF) | 0x80000000;
+    outb(dma, 0);
+    outl(dma + 4, (u32)(__UINTPTR_TYPE__)prd);
+    outb(dma + 2, inb(dma + 2) | 6); /* clear "done" and "error" */
+    outb(dma, direction);
+    command(lba, count, writing ? 0xCA : 0xC8);
+    __asm__ volatile("" : : : "memory");
+    outb(dma, direction | 1);
+    u8 state = 0;
+    for (u64 end = hw_us() + 5000000; !(state & 6) && hw_us() < end;) state = inb(dma + 2);
+    outb(dma, 0);
+    if ((state & 2) || !(state & 4) || !wait_disk(0)) return 0;
+    __asm__ volatile("" : : : "memory");
+    if (!writing) memcpy(data, bounce, bytes);
+    return 1;
+}
+
+static int transfer(u32 lba, u32 count, u8 *data, int writing) {
+    if (!wait_disk(0)) return 0;
+    if (dma) {
+        if (transfer_dma(lba, count, data, writing)) return 1;
+        dma = 0; /* not this disk: carry on the slow way */
+        if (!wait_disk(0)) return 0;
+    }
+    command(lba, count, writing ? 0x30 : 0x20);
     for (u32 s = 0; s < count; s++, data += 512) {
         if (!wait_disk(1)) return 0;
         if (writing) outsw(0x1F0, data, 256);
@@ -43,6 +99,7 @@ static u32 le32(const u8 *p) { return le16(p) | le16(p + 2) << 16; }
 
 void fs_init(void) {
     u8 b[512];
+    dma_init();
     if (!read_sector(0, b) || le16(b + 510) != 0xAA55 || le16(b + 11) != 512) return;
     per_cluster = b[13];
     fat_start = le16(b + 14);

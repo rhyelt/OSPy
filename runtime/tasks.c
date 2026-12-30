@@ -4,8 +4,9 @@
 #define TASKS 16
 #define STACK (256 * 1024)
 
-static struct Task { Ctx ctx; ExcState exc; void (*fn)(void *); void *arg; int live, waiting; } task[TASKS + 1];
-static u8 stacks[TASKS][STACK] __attribute__((aligned(16))); /* in .bss, so the collector scans them */
+static struct Task { Ctx ctx; ExcState exc; void (*fn)(void *); void *arg; int live, waiting; const u8 *low; } task[TASKS + 1];
+/* Not in .bss: the collector looks only at the part each live task is using. */
+__attribute__((section(".heap"), aligned(16))) static u8 stacks[TASKS][STACK];
 static int current; /* 0 is the main program */
 
 static void switch_next(void) {
@@ -13,11 +14,18 @@ static void switch_next(void) {
     do next = (next + 1) % (TASKS + 1); while (next && !task[next].live);
     if (next == current) return;
     task[current].exc = py_state;
+    task[current].low = (const u8 *)__builtin_frame_address(0) - 256;
     if (py_setjmp(task[current].ctx) == 0) {
         current = next;
         py_state = task[next].exc;
         py_longjmp(task[next].ctx);
     }
+}
+
+const u8 *py_scan_tasks(const u8 *here, void (*each)(const u8 *, const u8 *)) {
+    for (int i = 1; i <= TASKS; i++)
+        if (task[i].live) each(i == current ? here : task[i].low ? task[i].low : stacks[i - 1] + STACK, stacks[i - 1] + STACK);
+    return current ? task[0].low : 0;
 }
 
 static int all_waiting(void) {

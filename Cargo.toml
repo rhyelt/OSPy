@@ -11,3 +11,8 @@ rustpython-parser = { version = "0.4", default-features = false, features = ["lo
 [profile.release]
 strip = true
 panic = "abort"
+# The compiler runs for milliseconds, so favour building it quickly.
+opt-level = 1
+
+[patch.crates-io]
+unicode_names2 = { path = "stubs/unicode_names2" }
