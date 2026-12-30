@@ -5,6 +5,9 @@ static inline void outw(u16 p, u16 v) { __asm__ volatile("outw %0, %1" : : "a"(v
 static inline void outl(u16 p, u32 v) { __asm__ volatile("outl %0, %1" : : "a"(v), "Nd"(p)); }
 static inline u8 inb(u16 p) { u8 v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
 static inline u16 inw(u16 p) { u16 v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+/* String transfers move a whole block for one trip to the device. */
+static inline void insw(u16 p, void *to, u32 words) { __asm__ volatile("rep insw" : "+D"(to), "+c"(words) : "d"(p) : "memory"); }
+static inline void outsw(u16 p, const void *from, u32 words) { __asm__ volatile("rep outsw" : "+S"(from), "+c"(words) : "d"(p) : "memory"); }
 static inline u32 inl(u16 p) { u32 v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
 
 /* Returns the PCI config address of a device, or 0. Also enables I/O, memory and DMA. */

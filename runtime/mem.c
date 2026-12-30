@@ -10,6 +10,7 @@ __attribute__((section(".heap"), aligned(16))) static u8 heap[HEAP];
 /* Collector tables live outside .bss so that they are not scanned as roots. */
 __attribute__((section(".heap"))) static u8 starts[UNITS / 8];
 __attribute__((section(".heap"))) static u32 marks[MARKS];
+extern u8 py_stack[];
 extern u8 _roots_start[], _roots_end[], _prog_start[], _prog_end[];
 
 /* Every block: 16 byte header {size in units, state} then the data. */
@@ -50,7 +51,12 @@ static void collect(void) {
     Ctx regs;
     py_setjmp(regs); /* puts callee-saved registers on the stack, which lives in .bss */
     scan((const u8 *)regs, (const u8 *)regs + sizeof regs);
-    scan(_roots_start, _roots_end);
+    /* The part of the main stack below here is dead; old pointers there would keep garbage alive. */
+    const u8 *here = (const u8 *)regs;
+    if (here > py_stack && here < py_stack + (1 << 20)) {
+        scan(_roots_start, py_stack);
+        scan(here, _roots_end);
+    } else scan(_roots_start, _roots_end);
     scan(_prog_start, _prog_end);
     drain();
     while (overflowed) {
@@ -90,7 +96,7 @@ static void *take(u32 need) {
         } else *link = b->next;
         b->state = USED;
         u8 *data = (u8 *)b + GRAIN;
-        for (u64 i = 0; i < ((u64)b->units - 1) * GRAIN; i++) data[i] = 0;
+        __builtin_memset(data, 0, (__SIZE_TYPE__)(b->units - 1) * GRAIN);
         return data;
     }
     return 0;

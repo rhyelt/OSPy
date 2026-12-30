@@ -8,7 +8,7 @@ const Str *py_input(const Str *prompt, const char *file, int line) {
         if (!c) { py_idle(); continue; }
         if (c == '\n') break;
         if (c == '\b') { if (n) { n--; con_puts("\b \b"); } }
-        else if (c >= 32 && c < 127 && n < 256) { buf[n++] = c; con_putc(c); }
+        else if ((u8)c >= 32 && (u8)c < 127 && n < 256) { buf[n++] = c; con_putc(c); }
     }
     con_putc('\n');
     return py_str_new(buf, n, file, line);

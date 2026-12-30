@@ -23,6 +23,7 @@ const BUILTIN_ERRORS: &[(&str, &str)] = &[
     ("RecursionError", "RuntimeError"),
     ("OSError", "Exception"),
     ("FileNotFoundError", "OSError"),
+    ("FileExistsError", "OSError"),
     ("IsADirectoryError", "OSError"),
     ("ConnectionError", "OSError"),
     ("TimeoutError", "OSError"),
@@ -33,13 +34,18 @@ const BUILTIN_ERRORS: &[(&str, &str)] = &[
 struct Func {
     params: Vec<(String, Ty)>,
     ret: Ty,
+    /// For the last parameters, the hidden global holding each default value.
+    defaults: Vec<(String, Ty)>,
 }
 
 struct Class {
     module: usize,
     name: String,
-    /// In the order they were first seen.
+    /// Its own fields, in the order they were first seen.
     fields: Vec<(String, Ty)>,
+    base: Option<usize>,
+    /// Methods defined in this class itself: name to C name.
+    methods: BTreeMap<String, String>,
 }
 
 /// What a top-level name in a module refers to.
@@ -75,6 +81,10 @@ struct Compiler<'a> {
     strings: Vec<String>,
     descs: BTreeMap<String, String>,
     thunks: Vec<String>,
+    /// Default values: hidden global name to type.
+    defaults: BTreeMap<String, Ty>,
+    /// The class each method belongs to, by C name.
+    method_class: HashMap<String, usize>,
 }
 
 struct Try {
@@ -148,6 +158,65 @@ fn dotted(e: &Expr) -> Option<String> {
 /// C name of a method. The class name's length keeps every pair distinct.
 fn method(m: usize, class: &str, name: &str) -> String {
     format!("m{m}_{}{class}_{name}", class.len())
+}
+
+fn names_in(e: &Expr, out: &mut BTreeSet<String>) {
+    let mut go = |x: &Expr| names_in(x, out);
+    match e {
+        Expr::Name(n) => {
+            out.insert(n.id.to_string());
+        }
+        Expr::BinOp(o) => {
+            go(&o.left);
+            go(&o.right);
+        }
+        Expr::UnaryOp(o) => go(&o.operand),
+        Expr::BoolOp(o) => o.values.iter().for_each(go),
+        Expr::Compare(c) => {
+            go(&c.left);
+            c.comparators.iter().for_each(go);
+        }
+        Expr::IfExp(i) => {
+            go(&i.test);
+            go(&i.body);
+            go(&i.orelse);
+        }
+        Expr::Call(c) => {
+            go(&c.func);
+            c.args.iter().for_each(&mut go);
+            c.keywords.iter().for_each(|k| go(&k.value));
+        }
+        Expr::Attribute(a) => go(&a.value),
+        Expr::Subscript(s) => {
+            go(&s.value);
+            go(&s.slice);
+        }
+        Expr::Slice(s) => [&s.lower, &s.upper, &s.step].into_iter().flatten().for_each(|x| go(x)),
+        Expr::Tuple(t) => t.elts.iter().for_each(go),
+        Expr::List(t) => t.elts.iter().for_each(go),
+        Expr::Set(t) => t.elts.iter().for_each(go),
+        Expr::Dict(d) => d.keys.iter().flatten().chain(&d.values).for_each(go),
+        Expr::JoinedStr(j) => j.values.iter().for_each(go),
+        Expr::FormattedValue(f) => go(&f.value),
+        Expr::Lambda(l) => go(&l.body),
+        Expr::SetComp(l) => {
+            go(&l.elt);
+            l.generators.iter().for_each(|g| go(&g.iter));
+            l.generators.iter().flat_map(|g| &g.ifs).for_each(go);
+        }
+        Expr::DictComp(l) => {
+            go(&l.key);
+            go(&l.value);
+            l.generators.iter().for_each(|g| go(&g.iter));
+            l.generators.iter().flat_map(|g| &g.ifs).for_each(go);
+        }
+        Expr::ListComp(l) => {
+            go(&l.elt);
+            l.generators.iter().for_each(|g| go(&g.iter));
+            l.generators.iter().flat_map(|g| &g.ifs).for_each(go);
+        }
+        _ => {}
+    }
 }
 
 fn offset(node: &impl Ranged) -> usize {
@@ -256,6 +325,20 @@ impl<'a> Compiler<'a> {
                     let key = self.key(m, e, "hint");
                     Ok(self.t.keyed(key, K::List(elem)))
                 }
+                Some("set") => {
+                    let elem = self.annotation(m, &s.slice)?;
+                    let key = self.key(m, e, "hint");
+                    Ok(self.t.keyed(key, K::Set(elem)))
+                }
+                Some("tuple") => {
+                    let parts = match &*s.slice {
+                        Expr::Tuple(t) => t.elts.iter().collect(),
+                        other => vec![other],
+                    };
+                    let items = parts.into_iter().map(|p| self.annotation(m, p)).collect::<Result<Vec<_>>>()?;
+                    let key = self.key(m, e, "hint");
+                    Ok(self.t.tuple(key, items))
+                }
                 Some("dict") => match &*s.slice {
                     Expr::Tuple(t) if t.elts.len() == 2 => {
                         let k = self.annotation(m, &t.elts[0])?;
@@ -304,15 +387,18 @@ impl<'a> Compiler<'a> {
             return Err(self.err(m, f, "SyntaxError", "only plain parameters are supported yet"));
         }
         let mut params = Vec::new();
+        let mut defaults = Vec::new();
         for (i, p) in a.args.iter().enumerate() {
-            if p.default.is_some() {
-                return Err(self.err(m, f, "SyntaxError", "default parameter values are not supported yet"));
-            }
             let ty = match (&p.def.annotation, class) {
                 (_, Some(c)) if i == 0 => self.class_type(c),
                 (Some(hint), _) => self.annotation(m, hint)?,
                 (None, _) => self.t.var(format!("{cname}.{}", p.def.arg)),
             };
+            if p.default.is_some() {
+                let slot = format!("gd_{cname}_{}", p.def.arg);
+                self.defaults.insert(slot.clone(), ty);
+                defaults.push((slot, ty));
+            }
             params.push((p.def.arg.to_string(), ty));
         }
         if class.is_some() && params.is_empty() {
@@ -322,7 +408,7 @@ impl<'a> Compiler<'a> {
             Some(r) => self.annotation(m, r)?,
             None => self.t.var(format!("{cname}.return")),
         };
-        if self.funcs.insert(cname.to_string(), Func { params, ret }).is_some() {
+        if self.funcs.insert(cname.to_string(), Func { params, ret, defaults }).is_some() {
             return Err(self.err(m, f, "SyntaxError", format!("`{}` is defined twice", f.name)));
         }
         Ok(())
@@ -346,10 +432,7 @@ impl<'a> Compiler<'a> {
                         }
                         let name = c.name.to_string();
                         match c.bases.first().map(|b| dotted(b).unwrap_or_default()) {
-                            Some(base) if base != "object" => {
-                                if !self.errors.contains_key(&base) {
-                                    return Err(module.err(stmt, "SyntaxError", "inheritance is supported only for exception classes"));
-                                }
+                            Some(base) if self.errors.contains_key(&base) => {
                                 let empty = c.body.iter().all(|s| matches!(s, Stmt::Pass(_)) || matches!(s, Stmt::Expr(e) if literal_str(&e.value).is_some()));
                                 if !empty {
                                     return Err(module.err(stmt, "SyntaxError", "an exception class may only contain `pass`"));
@@ -358,8 +441,9 @@ impl<'a> Compiler<'a> {
                             }
                             _ => {
                                 let id = self.classes.len();
-                                self.classes.push(Class { module: m, name: name.clone(), fields: Vec::new() });
+                                self.classes.push(Class { module: m, name: name.clone(), fields: Vec::new(), base: None, methods: BTreeMap::new() });
                                 self.t.class_names.push(name.clone());
+                                self.t.class_base.push(None);
                                 table.insert(name, Sym::Class(id));
                             }
                         }
@@ -413,6 +497,30 @@ impl<'a> Compiler<'a> {
         }
         for (m, module) in self.p.modules.iter().enumerate() {
             for stmt in &module.body {
+                let Stmt::ClassDef(c) = stmt else { continue };
+                let Some(Sym::Class(id)) = self.names[m].get(c.name.as_str()).cloned() else { continue };
+                let base = c.bases.first().map(|b| dotted(b).unwrap_or_default()).filter(|b| b != "object");
+                if let Some(base) = base {
+                    let K::Class(up) = self.named_type(m, &base).map_or(K::Var, |t| self.t.kind(t)) else {
+                        return Err(module.err(stmt, "NameError", format!("`{base}` is not a class")));
+                    };
+                    if self.t.is_sub(up, id) {
+                        return Err(module.err(stmt, "TypeError", "classes cannot inherit from each other"));
+                    }
+                    self.classes[id].base = Some(up);
+                    self.t.class_base[id] = Some(up);
+                }
+                for s in &c.body {
+                    if let Stmt::FunctionDef(f) = s {
+                        let cname = method(m, c.name.as_str(), f.name.as_str());
+                        self.method_class.insert(cname.clone(), id);
+                        self.classes[id].methods.insert(f.name.to_string(), cname);
+                    }
+                }
+            }
+        }
+        for (m, module) in self.p.modules.iter().enumerate() {
+            for stmt in &module.body {
                 match stmt {
                     Stmt::FunctionDef(f) => self.signature(m, &format!("f{m}_{}", f.name), f, None)?,
                     Stmt::ClassDef(c) => {
@@ -435,7 +543,52 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // A method that overrides another must take and give the same types.
+        for id in 0..self.classes.len() {
+            let Some(base) = self.classes[id].base else { continue };
+            for (name, cname) in self.classes[id].methods.clone() {
+                let Some(over) = self.find_method(base, &name) else { continue };
+                if name == "__init__" {
+                    continue;
+                }
+                let (mine, theirs) = (self.funcs[&cname].clone(), self.funcs[&over].clone());
+                let same = mine.params.len() == theirs.params.len()
+                    && mine.params.iter().zip(&theirs.params).skip(1).all(|(a, b)| self.t.unify(a.1, b.1))
+                    && self.t.unify(mine.ret, theirs.ret);
+                if !same {
+                    let class = &self.classes[id];
+                    return Err(Box::new(Error::plain(&self.p.modules[class.module].file, "TypeError",
+                        format!("`{}.{name}` overrides a method and must take and return the same types", class.name))));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// The C name of a method, looked up in a class and then its bases.
+    fn find_method(&self, class: usize, name: &str) -> Option<String> {
+        let mut at = Some(class);
+        while let Some(c) = at {
+            if let Some(m) = self.classes[c].methods.get(name) {
+                return Some(m.clone());
+            }
+            at = self.classes[c].base;
+        }
+        None
+    }
+
+    /// The class followed by its bases, outermost first.
+    fn lineage(&self, class: usize) -> Vec<usize> {
+        let mut line = vec![class];
+        while let Some(up) = self.classes[line[0]].base {
+            line.insert(0, up);
+        }
+        line
+    }
+
+    /// The closest class both derive from.
+    fn common_base(&self, a: usize, b: usize) -> Option<usize> {
+        self.lineage(a).into_iter().rev().find(|c| self.t.is_sub(b, *c))
     }
 
     // ----- one whole pass over the program -----
@@ -454,11 +607,16 @@ impl<'a> Compiler<'a> {
             top.has_try = true;
             for stmt in &module.body {
                 match stmt {
-                    Stmt::FunctionDef(f) => code.push_str(&self.function(m, format!("f{m}_{}", f.name), f)?),
+                    Stmt::FunctionDef(f) => {
+                        self.set_defaults(&mut top, &format!("f{m}_{}", f.name), f)?;
+                        code.push_str(&self.function(m, format!("f{m}_{}", f.name), f)?);
+                    }
                     Stmt::ClassDef(c) => {
                         for s in &c.body {
                             if let Stmt::FunctionDef(f) = s {
-                                code.push_str(&self.function(m, method(m, c.name.as_str(), f.name.as_str()), f)?);
+                                let cname = method(m, c.name.as_str(), f.name.as_str());
+                                self.set_defaults(&mut top, &cname, f)?;
+                                code.push_str(&self.function(m, cname, f)?);
                             }
                         }
                     }
@@ -469,6 +627,12 @@ impl<'a> Compiler<'a> {
                 "static _Bool done{m};\nvoid init{m}(void) {{\n    if (done{m}) return;\n    done{m} = 1;\n{}}}\n",
                 top.out
             ));
+            for (name, ty) in &self.defaults {
+                let owner = [format!("gd_f{m}_"), format!("gd_m{m}_")];
+                if owner.iter().any(|o| name.starts_with(o.as_str())) {
+                    code = format!("{} {name};\n{code}", self.t.c(*ty));
+                }
+            }
             for (key, ty) in &self.globals {
                 if key.0 == m {
                     code = format!("{} g{m}_{};\n_Bool s{m}_{};\n{code}", self.t.c(*ty), key.1, key.1);
@@ -483,12 +647,21 @@ impl<'a> Compiler<'a> {
         for c in 0..self.classes.len() {
             header.push_str(&format!("struct C{c};\n"));
         }
-        for (c, class) in self.classes.iter().enumerate() {
-            header.push_str(&format!("struct C{c} {{ char unused;"));
-            for (name, ty) in &class.fields {
-                header.push_str(&format!(" {} a_{name};", self.t.c(*ty)));
+        for c in 0..self.classes.len() {
+            // Inherited fields come first, so a derived object can stand in for its base.
+            header.push_str(&format!("struct C{c} {{ const Desc *desc;"));
+            let mut seen = HashSet::new();
+            for up in self.lineage(c) {
+                for (name, ty) in &self.classes[up].fields {
+                    if seen.insert(name.clone()) {
+                        header.push_str(&format!(" {} a_{name};", self.t.c(*ty)));
+                    }
+                }
             }
             header.push_str(" };\n");
+        }
+        for (name, ty) in &self.defaults {
+            header.push_str(&format!("extern {} {name};\n", self.t.c(*ty)));
         }
         for (name, f) in &self.funcs {
             header.push_str(&format!("{} {name}({});\n", self.t.c(f.ret), self.params(f)));
@@ -517,33 +690,68 @@ impl<'a> Compiler<'a> {
 
     /// The runtime description of a type, used to print and compare values.
     fn desc(&mut self, ty: Ty) -> String {
-        let (kind, a, b, name, to_str) = match self.t.kind(ty) {
-            K::Float => ("D_FLOAT", None, None, None, None),
-            K::Bool => ("D_BOOL", None, None, None, None),
-            K::Str => ("D_STR", None, None, None, None),
-            K::None => ("D_NONE", None, None, None, None),
-            K::List(e) => ("D_LIST", Some(self.desc(e)), None, None, None),
-            K::Dict(k, v) => ("D_DICT", Some(self.desc(k)), Some(self.desc(v)), None, None),
-            K::Class(c) => {
-                let class = &self.classes[c];
-                let method = method(class.module, &class.name, "__str__");
-                let name = class.name.clone();
-                ("D_OBJ", None, None, Some(name), self.funcs.contains_key(&method).then_some(method))
+        let (mut a, mut b, mut name, mut to_str, mut items) = (None, None, None, None, Vec::new());
+        let (kind, id) = match self.t.kind(ty) {
+            K::Float => ("D_FLOAT", "d_FLOAT".to_string()),
+            K::Bool => ("D_BOOL", "d_BOOL".into()),
+            K::Str => ("D_STR", "d_STR".into()),
+            K::None => ("D_NONE", "d_NONE".into()),
+            K::Func(_) => ("D_FUNC", "d_FUNC".into()),
+            K::List(e) => {
+                let e = self.desc(e);
+                let id = format!("d_L{e}");
+                a = Some(e);
+                ("D_LIST", id)
             }
-            _ => ("D_INT", None, None, None, None),
-        };
-        let id = match self.t.kind(ty) {
-            K::Class(c) => format!("d_c{c}"),
-            _ => format!("d_{}{}{}", &kind[2..], a.as_deref().unwrap_or(""), b.as_deref().unwrap_or("")),
+            K::Set(e) => {
+                let e = self.desc(e);
+                let id = format!("d_S{e}");
+                a = Some(e);
+                ("D_SET", id)
+            }
+            K::Dict(k, v) => {
+                let (k, v) = (self.desc(k), self.desc(v));
+                let id = format!("d_M{k}{v}");
+                (a, b) = (Some(k), Some(v));
+                ("D_DICT", id)
+            }
+            K::Tuple(i) => {
+                items = self.t.tuples[i].clone().into_iter().map(|t| self.desc(t)).collect();
+                ("D_TUPLE", format!("d_T{}_{}", items.len(), items.concat()))
+            }
+            K::Class(c) => {
+                to_str = self.find_method(c, "__str__");
+                name = Some(self.classes[c].name.clone());
+                ("D_OBJ", format!("d_c{c}"))
+            }
+            _ => ("D_INT", "d_INT".into()),
         };
         if !self.descs.contains_key(&id) {
             let r = |x: &Option<String>| x.as_ref().map_or("0".into(), |v| format!("&{v}"));
             let cast = to_str.map_or("0".into(), |f| format!("(const Str *(*)(void *)){f}"));
             let name = name.map_or("0".into(), |n| c_string(&n));
-            let body = format!("const Desc {id} = {{{kind}, {}, {}, {name}, {cast}}};\n", r(&a), r(&b));
+            let (list, count) = if items.is_empty() {
+                (String::new(), "0, 0".to_string())
+            } else {
+                let refs: Vec<String> = items.iter().map(|d| format!("&{d}")).collect();
+                (format!("static const Desc *const items_{id}[] = {{{}}};\n", refs.join(", ")), format!("items_{id}, {}", items.len()))
+            };
+            let body = format!("{list}const Desc {id} = {{{kind}, {}, {}, {name}, {cast}, {count}}};\n", r(&a), r(&b));
             self.descs.insert(id.clone(), body);
         }
         id
+    }
+
+    /// Default values are computed once, where the function is defined.
+    fn set_defaults(&mut self, top: &mut Body, cname: &str, f: &ast::StmtFunctionDef) -> Result<()> {
+        let slots = self.funcs[cname].defaults.clone();
+        for (p, (slot, ty)) in f.args.args.iter().filter(|p| p.default.is_some()).zip(slots) {
+            let e = p.default.as_deref().unwrap();
+            let v = self.expr(top, e)?;
+            let v = self.coerce(top, e, v, ty)?;
+            top.line(format!("{slot} = {};", v.c));
+        }
+        Ok(())
     }
 
     fn function(&mut self, m: usize, cname: String, f: &ast::StmtFunctionDef) -> Result<String> {
@@ -599,6 +807,11 @@ impl<'a> Compiler<'a> {
         if self.t.kind(want) == K::Float && matches!(self.t.kind(v.ty), K::Int | K::Bool) {
             return Ok(val(format!("(double)({})", v.c), FLOAT));
         }
+        if let (K::Class(w), K::Class(g)) = (self.t.kind(want), self.t.kind(v.ty)) {
+            if w != g && self.t.is_sub(g, w) {
+                return Ok(val(format!("(struct C{w} *){}", v.c), want));
+            }
+        }
         self.unify(b.m, node, want, v.ty)?;
         Ok(val(v.c, want))
     }
@@ -641,17 +854,37 @@ impl<'a> Compiler<'a> {
 
     fn truth(&self, v: &Val) -> String {
         match self.t.kind(v.ty) {
-            K::Str | K::List(_) => format!("(({})->len != 0)", v.c),
+            K::Str | K::List(_) | K::Set(_) | K::Tuple(_) => format!("(({})->len != 0)", v.c),
             K::Dict(..) => format!("(({})->keys.len != 0)", v.c),
             K::None => "0".into(),
-            K::File | K::Class(_) => "1".into(),
+            K::File | K::Class(_) | K::Func(_) => "1".into(),
             _ => format!("(({}) != 0)", v.c),
         }
     }
 
+    /// Code for an expression used only as true or false; `and`/`or` may mix types here.
     fn condition(&mut self, b: &mut Body, e: &Expr) -> Result<String> {
-        let v = self.expr(b, e)?;
-        Ok(self.truth(&v))
+        match e {
+            Expr::BoolOp(o) => {
+                let result = b.temp();
+                b.line(format!("_Bool {result};"));
+                let first = self.condition(b, &o.values[0])?;
+                b.line(format!("{result} = {first};"));
+                for next in &o.values[1..] {
+                    let not = if o.op == ast::BoolOp::And { "" } else { "!" };
+                    b.line(format!("if ({not}{result}) {{"));
+                    let v = self.condition(b, next)?;
+                    b.line(format!("{result} = {v};"));
+                    b.line("}".into());
+                }
+                Ok(result)
+            }
+            Expr::UnaryOp(u) if u.op == ast::UnaryOp::Not => Ok(format!("(!{})", self.condition(b, &u.operand)?)),
+            _ => {
+                let v = self.expr(b, e)?;
+                Ok(self.truth(&v))
+            }
+        }
     }
 
     fn string(&mut self, b: &Body, node: &impl Ranged, s: &str) -> Result<Val> {
@@ -1059,29 +1292,64 @@ impl<'a> Compiler<'a> {
                 }
                 _ => {}
             }
-            // for k, v in d.items():
-            if let Expr::Attribute(a) = &*c.func {
-                if a.attr.as_str() == "items" && c.args.is_empty() {
-                    let d = self.expr(b, &a.value)?;
-                    let (k, v) = match self.kind(b, iter, d.ty)? {
-                        K::Dict(k, v) => (k, v),
-                        K::Var => (self.later(b, &*a.value).ty, self.later(b, iter).ty),
-                        _ => return Err(self.err(m, iter, "AttributeError", "items() belongs to a dict")),
-                    };
-                    b.line(format!("for (i64 {i} = 0; {i} < ({})->keys.len; {i}++) {{", d.c));
-                    let key = self.unslot(&format!("({})->keys.items[{i}]", d.c), k);
-                    let key = self.value(b, k, key);
-                    let item = self.unslot(&format!("({})->vals.items[{i}]", d.c), v);
-                    let item = self.value(b, v, item);
-                    return Ok(vec![key, item]);
+            if dotted(&c.func).as_deref() == Some("zip") && c.args.len() == 2 {
+                let x = self.expr(b, &c.args[0])?;
+                let y = self.expr(b, &c.args[1])?;
+                let xs = self.collect(b, &c.args[0], x)?;
+                let ys = self.collect(b, &c.args[1], y)?;
+                b.line(format!("for (i64 {i} = 0; {i} < ({})->len && {i} < ({})->len; {i}++) {{", xs.c, ys.c));
+                let mut out = Vec::new();
+                for list in [xs, ys] {
+                    let K::List(e) = self.t.kind(list.ty) else { unreachable!() };
+                    let raw = self.unslot(&format!("({})->items[{i}]", list.c), e);
+                    out.push(self.value(b, e, raw));
                 }
+                return Ok(out);
             }
         }
         let v = self.expr(b, iter)?;
         Ok(vec![self.over(b, iter, v, &i)?])
     }
 
-    /// The loop part of `for x in value`, for strings, lists and dicts.
+    /// A list of everything a `for` loop over `v` would visit.
+    fn collect(&mut self, b: &mut Body, node: &Expr, v: Val) -> Result<Val> {
+        if matches!(self.t.kind(v.ty), K::List(_)) {
+            return Ok(v);
+        }
+        let place = self.place(b.m, node);
+        let key = self.scoped(b, node, "collect");
+        let elem = self.t.var(format!("{key}e"));
+        let ty = self.t.keyed(key, K::List(elem));
+        let list = self.value(b, ty, format!("py_list({place})"));
+        let i = b.temp();
+        let item = self.over(b, node, v, &i)?;
+        let item = self.coerce(b, node, item, elem)?;
+        let slot = self.slot(&item);
+        b.line(format!("py_append({}, {slot}, {place});", list.c));
+        b.line("}".into());
+        Ok(list)
+    }
+
+    /// A key that is the same on every pass for this place in the program.
+    fn scoped(&self, b: &Body, node: &impl Ranged, tag: &str) -> String {
+        format!("{}{}", b.func.as_deref().unwrap_or(""), self.key(b.m, node, tag))
+    }
+
+    /// The single type all items of a tuple share.
+    fn same_items(&mut self, b: &Body, node: &impl Ranged, i: usize) -> Result<Ty> {
+        let items = self.t.tuples[i].clone();
+        let Some(first) = items.first().copied() else {
+            return Ok(self.later(b, node).ty);
+        };
+        for t in &items[1..] {
+            if !self.t.unify(first, *t) {
+                return Err(self.err(b.m, node, "TypeError", "this works only on a tuple whose items all have the same type"));
+            }
+        }
+        Ok(first)
+    }
+
+    /// The loop part of `for x in value`, for strings and containers.
     fn over(&mut self, b: &mut Body, node: &Expr, v: Val, i: &str) -> Result<Val> {
         let place = self.place(b.m, node);
         match self.kind(b, node, v.ty)? {
@@ -1089,7 +1357,13 @@ impl<'a> Compiler<'a> {
                 b.line(format!("for (i64 {i} = 0; {i} < ({})->len; {i}++) {{", v.c));
                 Ok(self.value(b, STR, format!("py_index({}, {i}, {place})", v.c)))
             }
-            K::List(e) => {
+            K::List(e) | K::Set(e) => {
+                b.line(format!("for (i64 {i} = 0; {i} < ({})->len; {i}++) {{", v.c));
+                let item = self.unslot(&format!("({})->items[{i}]", v.c), e);
+                Ok(self.value(b, e, item))
+            }
+            K::Tuple(t) => {
+                let e = self.same_items(b, node, t)?;
                 b.line(format!("for (i64 {i} = 0; {i} < ({})->len; {i}++) {{", v.c));
                 let item = self.unslot(&format!("({})->items[{i}]", v.c), e);
                 Ok(self.value(b, e, item))
@@ -1146,7 +1420,7 @@ impl<'a> Compiler<'a> {
 
     /// `obj.field` for a class instance; new fields appear when `self.x` is assigned.
     fn field(&mut self, b: &mut Body, node: &impl Ranged, c: usize, obj: &str, name: &str, store: bool) -> Result<(String, Ty)> {
-        let found = self.classes[c].fields.iter().find(|f| f.0 == name).map(|f| f.1);
+        let found = self.lineage(c).into_iter().find_map(|k| self.classes[k].fields.iter().find(|f| f.0 == name).map(|f| f.1));
         let ty = match found {
             Some(ty) => ty,
             None if store || !self.strict => {
@@ -1232,6 +1506,34 @@ impl<'a> Compiler<'a> {
                     _ => return Err(self.err(m, target, "TypeError", format!("{} does not support item assignment", self.t.name(c.ty)))),
                 }
             }
+            Expr::List(l) => {
+                let tuple = Expr::Tuple(ast::ExprTuple { range: l.range, elts: l.elts.clone(), ctx: l.ctx });
+                return self.assign(b, &tuple, v);
+            }
+            Expr::Tuple(t) => {
+                let place = self.place(m, target);
+                let items: Vec<Ty> = match self.kind(b, target, v.ty)? {
+                    K::Tuple(i) => self.t.tuples[i].clone(),
+                    K::List(e) => vec![e; t.elts.len()],
+                    K::Var => {
+                        let key = self.scoped(b, target, "unpack");
+                        let items: Vec<Ty> = (0..t.elts.len()).map(|n| self.t.var(format!("{key}{n}"))).collect();
+                        let tuple = self.t.tuple(key, items.clone());
+                        self.unify(m, target, v.ty, tuple)?;
+                        items
+                    }
+                    _ => return Err(self.err(m, target, "TypeError", format!("cannot unpack {}", self.t.name(v.ty)))),
+                };
+                if items.len() != t.elts.len() {
+                    return Err(self.err(m, target, "ValueError", format!("cannot unpack {} values into {} names", items.len(), t.elts.len())));
+                }
+                b.line(format!("py_unpack({}, {}, {place});", v.c, t.elts.len()));
+                for (n, (name, ty)) in t.elts.iter().zip(items).enumerate() {
+                    let raw = self.unslot(&format!("({})->items[{n}]", v.c), ty);
+                    let item = self.value(b, ty, raw);
+                    self.assign(b, name, item)?;
+                }
+            }
             _ => return Err(self.err(m, target, "SyntaxError", "this kind of assignment is not supported yet")),
         }
         Ok(())
@@ -1312,6 +1614,15 @@ impl<'a> Compiler<'a> {
                     b.line(format!("py_extend({}, {}, {place});", left.c, right.c));
                     return Ok(());
                 }
+                if matches!(self.t.kind(left.ty), K::Set(_)) && matches!(self.t.kind(right.ty), K::Set(_)) {
+                    let old = left.clone();
+                    let new = self.binop(b, a, a.op, left, right)?;
+                    let place = self.place(m, target);
+                    let t = b.temp();
+                    b.line(format!("List *{t} = {};", new.c));
+                    b.line(format!("py_clear({0}); py_extend({0}, {t}, {place});", old.c));
+                    return Ok(());
+                }
                 let new = self.binop(b, a, a.op, left, right)?;
                 self.assign(b, target, new)
             }
@@ -1375,13 +1686,20 @@ impl<'a> Compiler<'a> {
                 }
                 match self.names[m].get(&name).cloned() {
                     Some(Sym::Global(t, n)) => self.load_global(b, e, t, &n),
-                    Some(_) => Err(self.err(m, e, "TypeError", format!("`{name}` is a function, class or module, not a value"))),
+                    Some(Sym::Func(f)) => Ok(self.function_value(b, &f)),
+                    Some(_) => Err(self.err(m, e, "TypeError", format!("`{name}` is a class or module, not a value"))),
+                    None if matches!(name.as_str(), "len" | "str" | "int" | "float" | "abs" | "bool" | "ord" | "chr")
+                        && !self.globals.contains_key(&(m, name.clone())) => self.builtin_value(b, e, &name),
                     None => self.load_global(b, e, m, &name),
                 }
             }
             Expr::Attribute(a) => {
                 let module = dotted(&a.value).and_then(|d| self.resolve_module(b, &d)).and_then(|f| self.module_index(&f));
                 if let Some(t) = module {
+                    let cname = format!("f{t}_{}", a.attr);
+                    if self.funcs.contains_key(&cname) {
+                        return Ok(self.function_value(b, &cname));
+                    }
                     return self.load_global(b, e, t, a.attr.as_str());
                 }
                 let obj = self.expr(b, &a.value)?;
@@ -1503,6 +1821,37 @@ impl<'a> Compiler<'a> {
                 }
                 let i = self.expr(b, &s.slice)?;
                 match self.kind(b, e, v.ty)? {
+                    K::Tuple(t) => {
+                        self.unify(m, &*s.slice, INT, i.ty)?;
+                        // A fixed position picks that item's own type.
+                        let fixed = match &*s.slice {
+                            Expr::Constant(c) => match &c.value {
+                                ast::Constant::Int(n) => n.to_string().parse::<i64>().ok(),
+                                _ => None,
+                            },
+                            Expr::UnaryOp(u) if u.op == ast::UnaryOp::USub => match &*u.operand {
+                                Expr::Constant(c) => match &c.value {
+                                    ast::Constant::Int(n) => n.to_string().parse::<i64>().ok().map(|n| -n),
+                                    _ => None,
+                                },
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let items = self.t.tuples[t].clone();
+                        let x = match fixed {
+                            Some(n) => {
+                                let at = if n < 0 { n + items.len() as i64 } else { n };
+                                match items.get(at as usize) {
+                                    Some(x) => *x,
+                                    None => return Err(self.err(m, e, "IndexError", "tuple index out of range")),
+                                }
+                            }
+                            None => self.same_items(b, e, t)?,
+                        };
+                        let raw = self.unslot(&format!("py_get({}, {}, {place})", v.c, i.c), x);
+                        Ok(self.value(b, x, raw))
+                    }
                     K::Str => {
                         self.unify(m, &*s.slice, INT, i.ty)?;
                         Ok(self.value(b, STR, format!("py_index({}, {}, {place})", v.c, i.c)))
@@ -1524,19 +1873,49 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::List(l) => {
-                let key = self.key(m, e, "list");
-                let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+                let key = self.scoped(b, e, "list");
                 let elem = self.t.var(format!("{key}e"));
                 let ty = self.t.keyed(key, K::List(elem));
                 let list = self.value(b, ty, format!("py_list({place})"));
-                for x in &l.elts {
-                    let v = self.expr(b, x)?;
+                let values = l.elts.iter().map(|x| self.expr(b, x)).collect::<Result<Vec<_>>>()?;
+                self.widen(b, e, elem, &values)?;
+                for (x, v) in l.elts.iter().zip(values) {
                     let v = self.coerce(b, x, v, elem)?;
                     let slot = self.slot(&v);
                     b.line(format!("py_append({}, {slot}, {place});", list.c));
                 }
                 Ok(list)
             }
+            Expr::Tuple(t) => {
+                let values = t.elts.iter().map(|x| self.expr(b, x)).collect::<Result<Vec<_>>>()?;
+                let key = self.scoped(b, e, "tuple");
+                let items: Vec<Ty> = (0..values.len()).map(|n| self.t.var(format!("{key}{n}"))).collect();
+                let ty = self.t.tuple(key, items.clone());
+                let tuple = self.value(b, ty, format!("py_list({place})"));
+                for ((x, v), want) in t.elts.iter().zip(values).zip(items) {
+                    if self.t.kind(v.ty) == K::None {
+                        return Err(self.err(m, x, "TypeError", "None cannot be put in a tuple yet"));
+                    }
+                    let v = self.coerce(b, x, v, want)?;
+                    let slot = self.slot(&v);
+                    b.line(format!("py_append({}, {slot}, {place});", tuple.c));
+                }
+                Ok(tuple)
+            }
+            Expr::Set(t) => {
+                let key = self.scoped(b, e, "set");
+                let elem = self.t.var(format!("{key}e"));
+                let ty = self.t.keyed(key, K::Set(elem));
+                let set = self.value(b, ty, format!("py_list({place})"));
+                for x in &t.elts {
+                    let v = self.expr(b, x)?;
+                    let v = self.coerce(b, x, v, elem)?;
+                    let (d, slot) = (self.desc(elem), self.slot(&v));
+                    b.line(format!("py_set_add({}, {slot}, &{d}, {place});", set.c));
+                }
+                Ok(set)
+            }
+            Expr::Lambda(l) => self.lambda(b, e, l),
             Expr::Dict(d) => {
                 let key = self.key(m, e, "dict");
                 let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
@@ -1559,40 +1938,50 @@ impl<'a> Compiler<'a> {
                 Ok(dict)
             }
             Expr::ListComp(l) => {
-                let key = self.key(m, e, "comp");
-                let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+                let key = self.scoped(b, e, "comp");
                 let elem = self.t.var(format!("{key}e"));
                 let ty = self.t.keyed(key, K::List(elem));
                 let list = self.value(b, ty, format!("py_list({place})"));
-                let depth = b.comps.len();
-                let mut closers = 0;
-                for g in &l.generators {
-                    let items = self.open_loop(b, &g.iter)?;
-                    closers += 1;
-                    match (&g.target, items.len()) {
-                        (Expr::Name(n), 1) => b.comps.push((n.id.to_string(), items[0].clone())),
-                        (Expr::Tuple(t), n) if t.elts.len() == n => {
-                            for (x, v) in t.elts.iter().zip(&items) {
-                                b.comps.push((dotted(x).unwrap_or_default(), v.clone()));
-                            }
-                        }
-                        _ => return Err(self.err(m, e, "SyntaxError", "unsupported loop variable")),
-                    }
-                    for cond in &g.ifs {
-                        let t = self.condition(b, cond)?;
-                        b.line(format!("if ({t}) {{"));
-                        closers += 1;
-                    }
-                }
-                let v = self.expr(b, &l.elt)?;
-                let v = self.coerce(b, &*l.elt, v, elem)?;
-                let slot = self.slot(&v);
-                b.line(format!("py_append({}, {slot}, {place});", list.c));
-                for _ in 0..closers {
-                    b.line("}".into());
-                }
-                b.comps.truncate(depth);
+                self.comprehension(b, &l.generators, &mut |me, b| {
+                    let v = me.expr(b, &l.elt)?;
+                    let v = me.coerce(b, &*l.elt, v, elem)?;
+                    let slot = me.slot(&v);
+                    b.line(format!("py_append({}, {slot}, {place});", list.c));
+                    Ok(())
+                })?;
                 Ok(list)
+            }
+            Expr::SetComp(l) => {
+                let key = self.scoped(b, e, "setcomp");
+                let elem = self.t.var(format!("{key}e"));
+                let ty = self.t.keyed(key, K::Set(elem));
+                let set = self.value(b, ty, format!("py_list({place})"));
+                self.comprehension(b, &l.generators, &mut |me, b| {
+                    let v = me.expr(b, &l.elt)?;
+                    let v = me.coerce(b, &*l.elt, v, elem)?;
+                    let (d, slot) = (me.desc(elem), me.slot(&v));
+                    b.line(format!("py_set_add({}, {slot}, &{d}, {place});", set.c));
+                    Ok(())
+                })?;
+                Ok(set)
+            }
+            Expr::DictComp(l) => {
+                let key = self.scoped(b, e, "dictcomp");
+                let k = self.t.var(format!("{key}k"));
+                let v = self.t.var(format!("{key}v"));
+                let ty = self.t.keyed(key, K::Dict(k, v));
+                let dict = self.value(b, ty, format!("py_dict({place})"));
+                self.comprehension(b, &l.generators, &mut |me, b| {
+                    let a = me.expr(b, &l.key)?;
+                    let a = me.coerce(b, &*l.key, a, k)?;
+                    let x = me.expr(b, &l.value)?;
+                    let x = me.coerce(b, &*l.value, x, v)?;
+                    let d = me.desc(k);
+                    let (a, x) = (me.slot(&a), me.slot(&x));
+                    b.line(format!("py_dict_set({}, {a}, {x}, &{d}, {place});", dict.c));
+                    Ok(())
+                })?;
+                Ok(dict)
             }
             Expr::JoinedStr(j) => {
                 let mut acc = self.string(b, e, "")?;
@@ -1629,7 +2018,7 @@ impl<'a> Compiler<'a> {
                 Ok(acc)
             }
             Expr::Call(c) => self.call(b, e, c),
-            _ => Err(self.err(m, e, "SyntaxError", "this expression is not supported yet (no tuples, sets or lambdas)")),
+            _ => Err(self.err(m, e, "SyntaxError", "this expression is not supported yet")),
         }
     }
 
@@ -1659,6 +2048,20 @@ impl<'a> Compiler<'a> {
             (O::Mult, K::Str, k) if ints(k) => return Ok(self.value(b, STR, format!("py_repeat({}, {}, {place})", l.c, r.c))),
             (O::Mult, K::List(_), k) if ints(k) => return Ok(self.value(b, l.ty, format!("py_list_repeat({}, {}, {place})", l.c, r.c))),
             _ => {}
+        }
+        if matches!(lk, K::Set(_)) && matches!(rk, K::Set(_)) {
+            let which = match op {
+                O::BitOr => Some('|'),
+                O::BitAnd => Some('&'),
+                O::Sub => Some('-'),
+                O::BitXor => Some('^'),
+                _ => None,
+            };
+            if let (Some(which), K::Set(x)) = (which, lk) {
+                self.unify(b.m, node, l.ty, r.ty)?;
+                let d = self.desc(x);
+                return Ok(self.value(b, l.ty, format!("py_set_op({}, {}, '{which}', &{d}, {place})", l.c, r.c)));
+            }
         }
         let symbol = match op {
             O::Add => "+",
@@ -1716,10 +2119,17 @@ impl<'a> Compiler<'a> {
                     self.unify(b.m, node, STR, l.ty)?;
                     format!("{not}(py_find({}, {}) >= 0)", r.c, l.c)
                 }
-                K::List(e) => {
+                K::Tuple(t) => {
+                    let x = self.same_items(b, node, t)?;
+                    let v = self.coerce(b, node, l.clone(), x)?;
+                    let (d, slot) = (self.desc(x), self.slot(&v));
+                    format!("{not}(py_list_find({}, {slot}, &{d}) >= 0)", r.c)
+                }
+                K::List(e) | K::Set(e) => {
+                    let find = if matches!(rk, K::Set(_)) { "py_find_hashed" } else { "py_list_find" };
                     let v = self.coerce(b, node, l.clone(), e)?;
                     let (d, slot) = (self.desc(e), self.slot(&v));
-                    format!("{not}(py_list_find({}, {slot}, &{d}) >= 0)", r.c)
+                    format!("{not}({find}({}, {slot}, &{d}) >= 0)", r.c)
                 }
                 K::Dict(k, _) => {
                     let v = self.coerce(b, node, l.clone(), k)?;
@@ -1750,6 +2160,12 @@ impl<'a> Compiler<'a> {
         if lk == K::Str && rk == K::Str {
             return Ok(format!("(py_str_cmp({}, {}) {symbol} 0)", l.c, r.c));
         }
+        let ordered = |k: K| matches!(k, K::Tuple(_) | K::List(_));
+        if ordered(lk) && ordered(rk) && !matches!(op, C::Eq | C::NotEq) && self.t.unify(l.ty, r.ty) {
+            let d = self.desc(l.ty);
+            let (a, c) = (self.slot(l), self.slot(r));
+            return Ok(format!("(py_order({a}, {c}, &{d}) {symbol} 0)"));
+        }
         if matches!(op, C::Eq | C::NotEq) && self.t.unify(l.ty, r.ty) {
             let d = self.desc(l.ty);
             let (a, c) = (self.slot(l), self.slot(r));
@@ -1766,37 +2182,326 @@ impl<'a> Compiler<'a> {
     }
 
     /// Calls a Python function; `this` is the object for a method call.
+    /// `impls`, for overridden methods, lists (C name, classes that use it).
     fn invoke(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, cname: &str, shown: &str, this: Option<Val>) -> Result<Val> {
+        let list = self.arguments(b, e, c, cname, shown, this.is_some() as usize)?;
+        let ret = self.funcs[cname].ret;
+        let call = match this {
+            Some(obj) => {
+                let owner = self.method_class[cname];
+                let mut all = vec![format!("(struct C{owner} *){}", obj.c)];
+                all.extend(list);
+                format!("{cname}({})", all.join(", "))
+            }
+            None => format!("{cname}({})", list.join(", ")),
+        };
+        Ok(self.value(b, ret, call))
+    }
+
+    /// The C arguments for a call, in parameter order: positional, keyword, then defaults.
+    fn arguments(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, cname: &str, shown: &str, skip: usize) -> Result<Vec<String>> {
         let f = self.funcs[cname].clone();
-        if !c.keywords.is_empty() {
-            return Err(self.err(b.m, e, "SyntaxError", "keyword arguments are not supported yet"));
+        let params = &f.params[skip..];
+        if c.args.len() > params.len() {
+            return Err(self.err(b.m, e, "TypeError", format!("{shown}() takes {} arguments but {} were given", params.len(), c.args.len())));
         }
-        let skip = this.is_some() as usize;
-        if c.args.len() + skip != f.params.len() {
-            let want = f.params.len() - skip;
-            return Err(self.err(b.m, e, "TypeError", format!("{shown}() takes {want} arguments but {} were given", c.args.len())));
-        }
-        let mut list: Vec<String> = this.into_iter().map(|v| v.c).collect();
-        for (node, p) in c.args.iter().zip(&f.params[skip..]) {
+        let mut given: Vec<Option<String>> = vec![None; params.len()];
+        for (i, node) in c.args.iter().enumerate() {
             let v = self.expr(b, node)?;
-            let v = self.coerce(b, node, v, p.1)?;
-            list.push(v.c);
+            given[i] = Some(self.coerce(b, node, v, params[i].1)?.c);
         }
-        Ok(self.value(b, f.ret, format!("{cname}({})", list.join(", "))))
+        for k in &c.keywords {
+            let name = k.arg.as_ref().map(|a| a.to_string()).unwrap_or_default();
+            let Some(i) = params.iter().position(|p| p.0 == name) else {
+                return Err(self.err(b.m, e, "TypeError", format!("{shown}() has no parameter `{name}`")));
+            };
+            if given[i].is_some() {
+                return Err(self.err(b.m, e, "TypeError", format!("{shown}() got `{name}` twice")));
+            }
+            let v = self.expr(b, &k.value)?;
+            given[i] = Some(self.coerce(b, &k.value, v, params[i].1)?.c);
+        }
+        let first_default = params.len().saturating_sub(f.defaults.len());
+        let mut list = Vec::new();
+        for (i, v) in given.into_iter().enumerate() {
+            list.push(match v {
+                Some(v) => v,
+                None if i >= first_default => f.defaults[i + f.defaults.len() - params.len()].0.clone(),
+                None => return Err(self.err(b.m, e, "TypeError", format!("{shown}() is missing the argument `{}`", params[i].0))),
+            });
+        }
+        Ok(list)
+    }
+
+    /// A method call that picks the implementation by the object's real class.
+    fn dispatch(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, class: usize, name: &str, obj: Val) -> Result<Val> {
+        let Some(base) = self.find_method(class, name) else {
+            return Err(self.err(b.m, e, "AttributeError", format!("`{}` has no method `{name}`", self.classes[class].name)));
+        };
+        let mut others: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for k in 0..self.classes.len() {
+            if self.t.is_sub(k, class) {
+                if let Some(used) = self.find_method(k, name).filter(|m| *m != base) {
+                    others.entry(used).or_default().push(k);
+                }
+            }
+        }
+        if others.is_empty() {
+            return self.invoke(b, e, c, &base, name, Some(obj));
+        }
+        let ret = self.funcs[&base].ret;
+        let result = b.temp();
+        b.line(format!("{} {result};", self.t.c(ret)));
+        for (cname, classes) in &others {
+            let mut tests = Vec::new();
+            for k in classes {
+                let ty = self.class_type(*k);
+                let d = self.desc(ty);
+                tests.push(format!("({})->desc == &{d}", obj.c));
+            }
+            b.line(format!("if ({}) {{", tests.join(" || ")));
+            self.branch(b, e, c, cname, name, &obj, &result)?;
+            b.line("} else".into());
+        }
+        b.line("{".into());
+        self.branch(b, e, c, &base, name, &obj, &result)?;
+        b.line("}".into());
+        Ok(val(result, ret))
+    }
+
+    /// One implementation's call inside `dispatch`, with its own defaults.
+    fn branch(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, cname: &str, name: &str, obj: &Val, result: &str) -> Result<()> {
+        let args = self.arguments(b, e, c, cname, name, 1)?;
+        let mut all = vec![format!("(struct C{} *){}", self.method_class[cname], obj.c)];
+        all.extend(args);
+        b.line(format!("{result} = {cname}({});", all.join(", ")));
+        Ok(())
     }
 
     fn construct(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, class: usize) -> Result<Val> {
         let ty = self.class_type(class);
         let place = self.place(b.m, e);
         let obj = self.value(b, ty, format!("py_alloc(sizeof(struct C{class}), {place})"));
+        let d = self.desc(ty);
+        b.line(format!("({})->desc = &{d};", obj.c));
         let name = self.classes[class].name.clone();
-        let init = method(self.classes[class].module, &name, "__init__");
-        if self.funcs.contains_key(&init) {
+        if let Some(init) = self.find_method(class, "__init__") {
             self.invoke(b, e, c, &init, &name, Some(obj.clone()))?;
-        } else if !c.args.is_empty() {
+        } else if !c.args.is_empty() || !c.keywords.is_empty() {
             return Err(self.err(b.m, e, "TypeError", format!("{name}() takes no arguments")));
         }
         Ok(obj)
+    }
+
+    /// A top-level function used as a value.
+    fn function_value(&mut self, b: &mut Body, cname: &str) -> Val {
+        let f = self.funcs[cname].clone();
+        let types: Vec<Ty> = f.params.iter().map(|p| p.1).collect();
+        let ty = self.t.func(format!("fv{cname}"), types.clone(), f.ret);
+        let adapter = format!("fv_{}_{cname}", b.m);
+        if !self.thunks.iter().any(|t| t.contains(&format!(" {adapter}("))) {
+            let mut decl = vec!["Closure *self".to_string()];
+            decl.extend(types.iter().enumerate().map(|(i, t)| format!("{} a{i}", self.t.c(*t))));
+            let pass: Vec<String> = (0..types.len()).map(|i| format!("a{i}")).collect();
+            self.thunks.push(format!(
+                "static {} {adapter}({}) {{ (void)self; return {cname}({}); }}\n",
+                self.t.c(f.ret),
+                decl.join(", "),
+                pass.join(", ")
+            ));
+        }
+        let place = "\"?\", 0";
+        let v = self.value(b, ty, format!("py_alloc(sizeof(Closure), {place})"));
+        b.line(format!("({})->fn = (void *){adapter};", v.c));
+        v
+    }
+
+    /// `key=len`: a built-in used as a value is the same as `lambda x: len(x)`.
+    fn builtin_value(&mut self, b: &mut Body, e: &Expr, name: &str) -> Result<Val> {
+        let range = e.range();
+        let load = ast::ExprContext::Load;
+        let x = Expr::Name(ast::ExprName { range, id: "it".into(), ctx: load });
+        let func = Expr::Name(ast::ExprName { range, id: name.into(), ctx: load });
+        let call = Expr::Call(ast::ExprCall { range, func: Box::new(func), args: vec![x], keywords: Vec::new() });
+        let arg = ast::ArgWithDefault {
+            range: Default::default(),
+            def: ast::Arg { range, arg: "it".into(), annotation: None, type_comment: None },
+            default: None,
+        };
+        let args = ast::Arguments { range: Default::default(), posonlyargs: vec![], args: vec![arg], vararg: None, kwonlyargs: vec![], kwarg: None };
+        self.lambda(b, e, &ast::ExprLambda { range, args: Box::new(args), body: Box::new(call) })
+    }
+
+    /// `lambda`: a C function plus a record of the local variables it uses,
+    /// which are copied when the lambda is created.
+    fn lambda(&mut self, b: &mut Body, e: &Expr, l: &ast::ExprLambda) -> Result<Val> {
+        let m = b.m;
+        let a = &l.args;
+        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.vararg.is_some() || a.kwarg.is_some() || a.args.iter().any(|p| p.default.is_some()) {
+            return Err(self.err(m, e, "SyntaxError", "a lambda may have only plain parameters"));
+        }
+        let key = self.scoped(b, e, "lambda");
+        let params: Vec<String> = a.args.iter().map(|p| p.def.arg.to_string()).collect();
+        let types: Vec<Ty> = (0..params.len()).map(|i| self.t.var(format!("{key}p{i}"))).collect();
+        let ret = self.t.var(format!("{key}r"));
+        let ty = self.t.func(key.clone(), types.clone(), ret);
+        let place = self.place(m, e);
+
+        let mut used = BTreeSet::new();
+        names_in(&l.body, &mut used);
+        let captured: Vec<String> = used
+            .into_iter()
+            .filter(|n| !params.contains(n))
+            .filter(|n| b.comps.iter().any(|c| &c.0 == n) || (b.func.is_some() && b.local_names.contains(n)))
+            .collect();
+        let mut values = Vec::new();
+        for name in &captured {
+            let node = Expr::Name(ast::ExprName { range: l.range, id: name.as_str().into(), ctx: ast::ExprContext::Load });
+            values.push(self.expr(b, &node)?);
+        }
+
+        let n = self.thunks.len();
+        let fname = format!("lam{m}_{n}");
+        // Reserve the slot so that nested lambdas get their own numbers.
+        self.thunks.push(String::new());
+        let mut inner = Body::new(m, Some(key));
+        inner.local_names = params.iter().cloned().collect();
+        let mut decl = vec!["Closure *self".to_string()];
+        for (i, (p, t)) in params.iter().zip(&types).enumerate() {
+            decl.push(format!("{} a{i}", self.t.c(*t)));
+            inner.comps.push((p.clone(), val(format!("a{i}"), *t)));
+        }
+        for (i, (name, v)) in captured.iter().zip(&values).enumerate() {
+            let raw = self.unslot(&format!("self->cap[{i}]"), v.ty);
+            inner.comps.push((name.clone(), val(format!("({raw})"), v.ty)));
+        }
+        let result = self.expr(&mut inner, &l.body)?;
+        let (body, returns) = if self.t.kind(result.ty) == K::None {
+            self.unify(m, e, ret, NONE)?;
+            (inner.out, "0".to_string())
+        } else {
+            let result = self.coerce(&mut inner, &*l.body, result, ret)?;
+            (inner.out, result.c)
+        };
+        let slot_at = self.thunks.iter().position(|t| t.is_empty()).unwrap();
+        self.thunks.remove(slot_at);
+        self.thunks.push(format!("static {} {fname}({}) {{\n    (void)self;\n{body}    return {returns};\n}}\n", self.t.c(ret), decl.join(", ")));
+
+        let closure = self.value(b, ty, format!("py_alloc(sizeof(Closure) + {} * 8, {place})", captured.len()));
+        b.line(format!("({})->fn = (void *){fname};", closure.c));
+        for (i, v) in values.iter().enumerate() {
+            let slot = self.slot(v);
+            b.line(format!("({})->cap[{i}] = {slot};", closure.c));
+        }
+        Ok(closure)
+    }
+
+    /// Calls a function value with arguments already computed.
+    fn apply(&mut self, b: &mut Body, node: &impl Ranged, f: &Val, args: Vec<Val>) -> Result<Val> {
+        let m = b.m;
+        let id = match self.kind(b, node, f.ty)? {
+            K::Func(id) => id,
+            K::Var => {
+                let key = self.scoped(b, node, "apply");
+                let types: Vec<Ty> = (0..args.len()).map(|i| self.t.var(format!("{key}{i}"))).collect();
+                let ret = self.t.var(format!("{key}r"));
+                let ty = self.t.func(key, types, ret);
+                self.unify(m, node, f.ty, ty)?;
+                let K::Func(id) = self.t.kind(f.ty) else { unreachable!() };
+                id
+            }
+            _ => return Err(self.err(m, node, "TypeError", format!("{} cannot be called", self.t.name(f.ty)))),
+        };
+        let (types, ret) = self.t.funcs[id].clone();
+        if types.len() != args.len() {
+            return Err(self.err(m, node, "TypeError", format!("this function takes {} arguments but {} were given", types.len(), args.len())));
+        }
+        let mut list = vec![f.c.clone()];
+        let mut sig = vec!["Closure *".to_string()];
+        for (v, want) in args.into_iter().zip(&types) {
+            list.push(self.coerce(b, node, v, *want)?.c);
+            sig.push(self.t.c(*want));
+        }
+        let call = format!("(({} (*)({}))({})->fn)({})", self.t.c(ret), sig.join(", "), f.c, list.join(", "));
+        if self.t.kind(ret) == K::None {
+            b.line(format!("(void){call};"));
+            return Ok(val("0", NONE));
+        }
+        Ok(self.value(b, ret, call))
+    }
+
+    /// Runs `item` for every combination a comprehension's clauses produce.
+    fn comprehension(&mut self, b: &mut Body, generators: &[ast::Comprehension], item: &mut dyn FnMut(&mut Self, &mut Body) -> Result<()>) -> Result<()> {
+        let depth = b.comps.len();
+        let mut closers = 0;
+        for g in generators {
+            let items = self.open_loop(b, &g.iter)?;
+            closers += 1;
+            self.bind(b, &g.target, items)?;
+            for cond in &g.ifs {
+                let t = self.condition(b, cond)?;
+                b.line(format!("if ({t}) {{"));
+                closers += 1;
+            }
+        }
+        item(self, b)?;
+        for _ in 0..closers {
+            b.line("}".into());
+        }
+        b.comps.truncate(depth);
+        Ok(())
+    }
+
+    /// Names a comprehension's loop variables without touching real variables.
+    fn bind(&mut self, b: &mut Body, target: &Expr, items: Vec<Val>) -> Result<()> {
+        match target {
+            Expr::Name(n) if items.len() == 1 => b.comps.push((n.id.to_string(), items[0].clone())),
+            Expr::Tuple(t) if items.len() == t.elts.len() => {
+                for (x, v) in t.elts.iter().zip(items) {
+                    self.bind(b, x, vec![v])?;
+                }
+            }
+            Expr::Tuple(t) if items.len() == 1 => {
+                let v = &items[0];
+                let types = match self.kind(b, target, v.ty)? {
+                    K::Tuple(i) => self.t.tuples[i].clone(),
+                    K::List(x) => vec![x; t.elts.len()],
+                    _ => (0..t.elts.len()).map(|_| self.later(b, target).ty).collect(),
+                };
+                if types.len() != t.elts.len() {
+                    return Err(self.err(b.m, target, "ValueError", "wrong number of names to unpack into"));
+                }
+                for (n, (x, ty)) in t.elts.iter().zip(types).enumerate() {
+                    let raw = self.unslot(&format!("({})->items[{n}]", v.c), ty);
+                    let part = self.value(b, ty, raw);
+                    self.bind(b, x, vec![part])?;
+                }
+            }
+            _ => return Err(self.err(b.m, target, "SyntaxError", "unsupported loop variable")),
+        }
+        Ok(())
+    }
+
+    /// When a container mixes related classes, its items become their common base.
+    fn widen(&mut self, b: &Body, node: &impl Ranged, elem: Ty, values: &[Val]) -> Result<()> {
+        let mut common: Option<usize> = None;
+        for v in values {
+            let K::Class(c) = self.t.kind(v.ty) else { return Ok(()) };
+            common = match common {
+                None => Some(c),
+                Some(x) => match self.common_base(x, c) {
+                    Some(base) => Some(base),
+                    None => return Ok(()),
+                },
+            };
+        }
+        if let Some(c) = common {
+            if self.t.kind(elem) == K::Var {
+                let ty = self.class_type(c);
+                self.unify(b.m, node, elem, ty)?;
+            }
+        }
+        Ok(())
     }
 
     fn spawn(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall) -> Result<Val> {
@@ -1844,18 +2549,63 @@ impl<'a> Compiler<'a> {
         if path == "kernel.tasks.spawn" {
             return self.spawn(b, e, c);
         }
-        let (func, params, ret): (&str, &[Ty], Ty) = match path {
-            "kernel.time.now" => ("k_time_now", &[], STR),
-            "kernel.time.time" => ("k_time_time", &[], INT),
-            "kernel.time.sleep" => ("k_time_sleep", &[FLOAT], NONE),
-            "kernel.time.sleep_ms" => ("k_time_sleep_ms", &[INT], NONE),
-            "kernel.sound.beep" => ("k_sound_beep", &[INT, INT], NONE),
-            "kernel.sound.play" => ("k_sound_play", &[STR], NONE),
-            "kernel.http.get" => ("k_http_get", &[STR], STR),
-            "kernel.http.post" => ("k_http_post", &[STR, STR], STR),
-            "kernel.tasks.run" => ("k_tasks_run", &[], NONE),
-            "kernel.tasks.pause" => ("k_tasks_pause", &[], NONE),
-            "kernel.tasks.exec" => ("k_tasks_exec", &[STR], NONE),
+        let strs = self.t.keyed("list[str]".into(), K::List(STR));
+        // Each parameter: its name, type, and the C text used when it is left out.
+        type P = &'static [(&'static str, Ty, &'static str)];
+        const NONE_: P = &[];
+        const DIR_NAME: P = &[("dir", STR, "&dot_"), ("name", STR, "")];
+        const PATH: P = &[("path", STR, "")];
+        const COLOR: &str = "color";
+        let (func, params, ret): (&str, P, Ty) = match path {
+            "kernel.time.now" => ("k_time_now", NONE_, STR),
+            "kernel.time.time" => ("k_time_time", NONE_, INT),
+            "kernel.time.sleep" => ("k_time_sleep", &[("seconds", FLOAT, "")], NONE),
+            "kernel.time.sleep_ms" => ("k_time_sleep_ms", &[("ms", INT, "")], NONE),
+            "kernel.sound.beep" => ("k_sound_beep", &[("frequency", INT, ""), ("ms", INT, "")], NONE),
+            "kernel.sound.play" => ("k_sound_play", PATH, NONE),
+            "kernel.http.get" => ("k_http_get", &[("url", STR, "")], STR),
+            "kernel.http.post" => ("k_http_post", &[("url", STR, ""), ("body", STR, "")], STR),
+            "kernel.tasks.run" => ("k_tasks_run", NONE_, NONE),
+            "kernel.tasks.pause" => ("k_tasks_pause", NONE_, NONE),
+            "kernel.tasks.exec" => ("k_tasks_exec", PATH, NONE),
+            "kernel.filesys.mkdir" => ("k_fs_mkdir", DIR_NAME, NONE),
+            "kernel.filesys.mkfile" => ("k_fs_mkfile", DIR_NAME, NONE),
+            "kernel.filesys.rmdir" => ("k_fs_rmdir", PATH, NONE),
+            "kernel.filesys.rmfile" => ("k_fs_rmfile", PATH, NONE),
+            "kernel.filesys.ls" => ("k_fs_ls", &[("path", STR, "&dot_")], strs),
+            "kernel.filesys.write" => ("k_fs_write", &[("path", STR, ""), ("contents", STR, "")], NONE),
+            "kernel.filesys.read" => ("k_fs_read", PATH, STR),
+            "kernel.filesys.cd" => ("k_fs_cd", PATH, NONE),
+            "kernel.filesys.cwd" => ("k_fs_cwd", NONE_, STR),
+            "kernel.filesys.exists" => ("k_fs_exists", PATH, BOOL),
+            "kernel.filesys.isdir" => ("k_fs_isdir", PATH, BOOL),
+            "kernel.screen.clear" => ("k_screen_clear", NONE_, NONE),
+            "kernel.screen.color" => ("k_screen_color", &[("fg", STR, ""), ("bg", STR, COLOR)], NONE),
+            "kernel.screen.move" => ("k_screen_move", &[("x", INT, ""), ("y", INT, "")], NONE),
+            "kernel.screen.put" => ("k_screen_put", &[("x", INT, ""), ("y", INT, ""), ("text", STR, "")], NONE),
+            "kernel.screen.width" => ("k_screen_width", NONE_, INT),
+            "kernel.screen.height" => ("k_screen_height", NONE_, INT),
+            "kernel.screen.x" => ("k_screen_x", NONE_, INT),
+            "kernel.screen.y" => ("k_screen_y", NONE_, INT),
+            "kernel.screen.cursor" => ("k_screen_cursor", &[("visible", BOOL, "")], NONE),
+            "kernel.keyboard.key" => ("k_keyboard_key", NONE_, STR),
+            "kernel.keyboard.poll" => ("k_keyboard_poll", NONE_, STR),
+            "kernel.mouse.x" => ("k_mouse_x", NONE_, INT),
+            "kernel.mouse.y" => ("k_mouse_y", NONE_, INT),
+            "kernel.mouse.left" => ("k_mouse_left", NONE_, BOOL),
+            "kernel.mouse.right" => ("k_mouse_right", NONE_, BOOL),
+            "kernel.mouse.middle" => ("k_mouse_middle", NONE_, BOOL),
+            "kernel.gui.start" => ("k_gui_start", &[("width", INT, "800"), ("height", INT, "600")], NONE),
+            "kernel.gui.stop" => ("k_gui_stop", NONE_, NONE),
+            "kernel.gui.show" => ("k_gui_show", NONE_, NONE),
+            "kernel.gui.clear" => ("k_gui_clear", &[("color", INT, "0")], NONE),
+            "kernel.gui.pixel" => ("k_gui_pixel", &[("x", INT, ""), ("y", INT, ""), ("color", INT, "")], NONE),
+            "kernel.gui.rect" => ("k_gui_rect", &[("x", INT, ""), ("y", INT, ""), ("width", INT, ""), ("height", INT, ""), ("color", INT, "")], NONE),
+            "kernel.gui.line" => ("k_gui_line", &[("x0", INT, ""), ("y0", INT, ""), ("x1", INT, ""), ("y1", INT, ""), ("color", INT, "")], NONE),
+            "kernel.gui.circle" => ("k_gui_circle", &[("x", INT, ""), ("y", INT, ""), ("radius", INT, ""), ("color", INT, "")], NONE),
+            "kernel.gui.text" => ("k_gui_text", &[("x", INT, ""), ("y", INT, ""), ("text", STR, ""), ("color", INT, "16777215")], NONE),
+            "kernel.gui.width" => ("k_gui_width", NONE_, INT),
+            "kernel.gui.height" => ("k_gui_height", NONE_, INT),
             _ => return Err(self.err(b.m, e, "AttributeError", format!("`{path}` does not exist"))),
         };
         if func == "k_sound_play" || func == "k_tasks_exec" {
@@ -1864,13 +2614,36 @@ impl<'a> Compiler<'a> {
             }
             self.uses.insert(if func == "k_tasks_exec" { "exec" } else { "play" });
         }
-        if !c.keywords.is_empty() || c.args.len() != params.len() {
-            return Err(self.err(b.m, e, "TypeError", format!("{path}() takes {} argument(s)", params.len())));
+        let given = c.args.len() + c.keywords.len();
+        if given > params.len() {
+            return Err(self.err(b.m, e, "TypeError", format!("{path}() takes at most {} argument(s)", params.len())));
+        }
+        // With only a name, mkdir and mkfile work in the current folder.
+        let shift = (params.first().map_or(false, |p| p.0 == "dir") && c.args.len() == 1 && c.keywords.is_empty()) as usize;
+        let mut slots: Vec<Option<String>> = vec![None; params.len()];
+        for (i, node) in c.args.iter().enumerate() {
+            let v = self.expr(b, node)?;
+            slots[i + shift] = Some(self.coerce(b, node, v, params[i + shift].1)?.c);
+        }
+        for k in &c.keywords {
+            let name = k.arg.as_ref().map(|a| a.to_string()).unwrap_or_default();
+            let Some(i) = params.iter().position(|p| p.0 == name).filter(|i| slots[*i].is_none()) else {
+                return Err(self.err(b.m, e, "TypeError", format!("{path}() has no parameter `{name}` to set here")));
+            };
+            let v = self.expr(b, &k.value)?;
+            slots[i] = Some(self.coerce(b, &k.value, v, params[i].1)?.c);
         }
         let mut list = Vec::new();
-        for (node, want) in c.args.iter().zip(params) {
-            let v = self.expr(b, node)?;
-            list.push(self.coerce(b, node, v, *want)?.c);
+        for (slot, p) in slots.into_iter().zip(params) {
+            list.push(match slot {
+                Some(v) => v,
+                None => match p.2 {
+                    "" => return Err(self.err(b.m, e, "TypeError", format!("{path}() is missing the argument `{}`", p.0))),
+                    "&dot_" => self.string(b, e, ".")?.c,
+                    COLOR => self.string(b, e, "black")?.c,
+                    other => other.to_string(),
+                },
+            });
         }
         list.push(place);
         let call = format!("{func}({})", list.join(", "));
@@ -1885,6 +2658,17 @@ impl<'a> Compiler<'a> {
     fn call(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall) -> Result<Val> {
         let m = b.m;
         if let Expr::Attribute(a) = &*c.func {
+            if matches!(&*a.value, Expr::Call(s) if dotted(&s.func).as_deref() == Some("super")) {
+                let class = b.func.as_ref().and_then(|f| self.method_class.get(f)).copied();
+                let Some(base) = class.and_then(|k| self.classes[k].base) else {
+                    return Err(self.err(m, e, "TypeError", "super() works only in a method of a derived class"));
+                };
+                let Some(cname) = self.find_method(base, a.attr.as_str()) else {
+                    return Err(self.err(m, e, "AttributeError", format!("the base class has no method `{}`", a.attr)));
+                };
+                let me = val("v_self", self.class_type(class.unwrap()));
+                return self.invoke(b, e, c, &cname, a.attr.as_str(), Some(me));
+            }
             if let Some(path) = dotted(&c.func).and_then(|d| self.resolve_module(b, &d)) {
                 if path.starts_with("kernel.") {
                     return self.kernel_call(b, e, c, &path);
@@ -1910,9 +2694,25 @@ impl<'a> Compiler<'a> {
             return self.method(b, e, c, obj, a.attr.as_str());
         }
 
-        let Some(name) = dotted(&c.func) else {
-            return Err(self.err(m, e, "TypeError", "this cannot be called"));
-        };
+        let held = dotted(&c.func).map_or(true, |n| {
+            b.comps.iter().any(|x| x.0 == n)
+                || b.local_names.contains(&n)
+                || match self.names[m].get(&n) {
+                    Some(Sym::Global(..)) => true,
+                    None => self.globals.contains_key(&(m, n.clone())),
+                    _ => false,
+                }
+        });
+        if held {
+            // A function value kept in a variable, list and so on.
+            if !c.keywords.is_empty() {
+                return Err(self.err(m, e, "SyntaxError", "keyword arguments need a function called by name"));
+            }
+            let f = self.expr(b, &c.func)?;
+            let args = self.args(b, c)?;
+            return self.apply(b, e, &f, args);
+        }
+        let name = dotted(&c.func).unwrap_or_default();
         if !b.local_names.contains(&name) {
             match self.names[m].get(&name).cloned() {
                 Some(Sym::Func(f)) => return self.invoke(b, e, c, &f, &name, None),
@@ -1930,20 +2730,24 @@ impl<'a> Compiler<'a> {
         let place = self.place(m, e);
         let kind = self.kind(b, e, obj.ty)?;
         if let K::Class(k) = kind {
-            let class = &self.classes[k];
-            let cname = method(class.module, &class.name, name);
-            if !self.funcs.contains_key(&cname) {
-                return Err(self.err(m, e, "AttributeError", format!("`{}` has no method `{name}`", class.name)));
+            // A field holding a function can be called like a method.
+            if self.find_method(k, name).is_none() && self.lineage(k).iter().any(|x| self.classes[*x].fields.iter().any(|f| f.0 == name)) {
+                let (slot, ty) = self.field(b, e, k, &obj.c, name, false)?;
+                let f = self.value(b, ty, slot);
+                let args = self.args(b, c)?;
+                return self.apply(b, e, &f, args);
             }
-            return self.invoke(b, e, c, &cname, name, Some(obj));
+            return self.dispatch(b, e, c, k, name, obj);
         }
-        // `.sort(reverse=True)` is the only keyword argument methods take.
+        // `.sort(key=..., reverse=...)` is the only use of keyword arguments on built-in methods.
         let mut reverse = "0".to_string();
+        let mut key = None;
         for k in &c.keywords {
-            if name != "sort" || k.arg.as_ref().map(|a| a.as_str()) != Some("reverse") {
-                return Err(self.err(m, e, "TypeError", format!("{name}() does not accept this keyword")));
+            match k.arg.as_ref().map(|a| a.as_str()) {
+                Some("reverse") if name == "sort" => reverse = self.condition(b, &k.value)?,
+                Some("key") if name == "sort" => key = Some(self.expr(b, &k.value)?),
+                _ => return Err(self.err(m, e, "TypeError", format!("{name}() does not accept this keyword"))),
             }
-            reverse = self.condition(b, &k.value)?;
         }
         let args = self.args(b, c)?;
         if kind == K::Var {
@@ -2054,7 +2858,7 @@ impl<'a> Compiler<'a> {
                         })
                     }
                     ("sort", 0) => {
-                        b.line(format!("py_sort({o}, &{d}, {reverse}, {place});"));
+                        self.sort(b, e, &obj, key, &reverse)?;
                         Ok(none)
                     }
                     ("reverse", 0) => {
@@ -2062,7 +2866,38 @@ impl<'a> Compiler<'a> {
                         Ok(none)
                     }
                     ("clear", 0) => {
-                        b.line(format!("({o})->len = 0;"));
+                        b.line(format!("py_clear({o});"));
+                        Ok(none)
+                    }
+                    ("copy", 0) => Ok(self.value(b, obj.ty, format!("py_list_slice({o}, 0, 9223372036854775807LL, {place})"))),
+                    _ => Err(bad(self)),
+                }
+            }
+            K::Set(x) => {
+                let d = self.desc(x);
+                match (name, args.len()) {
+                    ("add" | "remove" | "discard", 1) => {
+                        let v = self.coerce(b, e, args[0].clone(), x)?;
+                        let slot = self.slot(&v);
+                        b.line(match name {
+                            "add" => format!("py_set_add({o}, {slot}, &{d}, {place});"),
+                            "remove" => format!("py_remove({o}, {slot}, &{d}, {place});"),
+                            _ => format!("py_set_discard({o}, {slot}, &{d});"),
+                        });
+                        Ok(none)
+                    }
+                    ("union" | "intersection" | "difference" | "symmetric_difference", 1) => {
+                        self.unify(m, e, obj.ty, args[0].ty)?;
+                        let op = match name {
+                            "union" => '|',
+                            "intersection" => '&',
+                            "difference" => '-',
+                            _ => '^',
+                        };
+                        Ok(self.value(b, obj.ty, format!("py_set_op({o}, {}, '{op}', &{d}, {place})", args[0].c)))
+                    }
+                    ("clear", 0) => {
+                        b.line(format!("py_clear({o});"));
                         Ok(none)
                     }
                     ("copy", 0) => Ok(self.value(b, obj.ty, format!("py_list_slice({o}, 0, 9223372036854775807LL, {place})"))),
@@ -2072,6 +2907,21 @@ impl<'a> Compiler<'a> {
             K::Dict(k, x) => {
                 let kd = self.desc(k);
                 match (name, args.len()) {
+                    ("items", 0) => {
+                        let key = self.scoped(b, e, "items");
+                        let pair = self.t.tuple(format!("{key}p"), vec![k, x]);
+                        let ty = self.t.keyed(key, K::List(pair));
+                        let list = self.value(b, ty, format!("py_list({place})"));
+                        let i = b.temp();
+                        b.line(format!("for (i64 {i} = 0; {i} < ({o})->keys.len; {i}++) {{"));
+                        let t = b.temp();
+                        b.line(format!("List *{t} = py_list({place});"));
+                        b.line(format!("py_append({t}, ({o})->keys.items[{i}], {place});"));
+                        b.line(format!("py_append({t}, ({o})->vals.items[{i}], {place});"));
+                        b.line(format!("py_append({}, (u64)({t}), {place});", list.c));
+                        b.line("}".into());
+                        Ok(list)
+                    }
                     ("get", 2) => {
                         let key = self.coerce(b, e, args[0].clone(), k)?;
                         let other = self.coerce(b, e, args[1].clone(), x)?;
@@ -2092,7 +2942,7 @@ impl<'a> Compiler<'a> {
                         Ok(self.value(b, ty, format!("py_list_slice(&({o})->{field}, 0, 9223372036854775807LL, {place})")))
                     }
                     ("clear", 0) => {
-                        b.line(format!("({o})->keys.len = ({o})->vals.len = 0;"));
+                        b.line(format!("py_clear(&({o})->keys); py_clear(&({o})->vals);"));
                         Ok(none)
                     }
                     _ => Err(bad(self)),
@@ -2100,6 +2950,44 @@ impl<'a> Compiler<'a> {
             }
             _ => Err(bad(self)),
         }
+    }
+
+    /// The key of every item of a list, for `key=` arguments: (keys list, key description).
+    fn keys_of(&mut self, b: &mut Body, node: &Expr, list: &Val, elem: Ty, f: &Val) -> Result<(String, String)> {
+        let place = self.place(b.m, node);
+        let key = self.scoped(b, node, "keys");
+        let kt = self.t.var(format!("{key}k"));
+        let keys = b.temp();
+        b.line(format!("List *{keys} = py_list({place});"));
+        let i = b.temp();
+        b.line(format!("for (i64 {i} = 0; {i} < ({})->len; {i}++) {{", list.c));
+        let raw = self.unslot(&format!("({})->items[{i}]", list.c), elem);
+        let item = self.value(b, elem, raw);
+        let made = self.apply(b, node, f, vec![item])?;
+        let made = self.coerce(b, node, made, kt)?;
+        let slot = self.slot(&made);
+        b.line(format!("py_append({keys}, {slot}, {place});"));
+        b.line("}".into());
+        Ok((keys, self.desc(kt)))
+    }
+
+    fn sort(&mut self, b: &mut Body, node: &Expr, list: &Val, key: Option<Val>, reverse: &str) -> Result<()> {
+        let place = self.place(b.m, node);
+        let elem = match self.kind(b, node, list.ty)? {
+            K::List(x) => x,
+            _ => return Ok(()),
+        };
+        match key {
+            Some(f) => {
+                let (keys, kd) = self.keys_of(b, node, list, elem, &f)?;
+                b.line(format!("py_sort_by({}, {keys}, &{kd}, {reverse}, {place});", list.c));
+            }
+            None => {
+                let d = self.desc(elem);
+                b.line(format!("py_sort({}, &{d}, {reverse}, {place});", list.c));
+            }
+        }
+        Ok(())
     }
 
     fn builtin(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, name: &str) -> Result<Val> {
@@ -2134,37 +3022,94 @@ impl<'a> Compiler<'a> {
             return Ok(val("0", NONE));
         }
 
-        // `",".join(...)` style keyword: sorted(x, reverse=True)
         let mut reverse = "0".to_string();
+        let mut by = None;
         for k in &c.keywords {
-            if name != "sorted" || k.arg.as_ref().map(|a| a.as_str()) != Some("reverse") {
-                return Err(self.err(m, e, "TypeError", format!("{name}() does not accept this keyword")));
+            match k.arg.as_ref().map(|a| a.as_str()) {
+                Some("reverse") if name == "sorted" => reverse = self.condition(b, &k.value)?,
+                Some("key") if matches!(name, "sorted" | "min" | "max") => by = Some(self.expr(b, &k.value)?),
+                _ => return Err(self.err(m, e, "TypeError", format!("{name}() does not accept this keyword"))),
             }
-            reverse = self.condition(b, &k.value)?;
         }
-        if matches!(name, "list" | "sorted") && c.args.len() == 1 {
-            let key = self.key(m, e, "tolist");
-            let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+        if matches!(name, "list" | "sorted" | "set") && c.args.len() == 1 {
+            let key = self.scoped(b, e, "tolist");
             let elem = self.t.var(format!("{key}e"));
-            let ty = self.t.keyed(key, K::List(elem));
+            let ty = self.t.keyed(key, if name == "set" { K::Set(elem) } else { K::List(elem) });
             let list = self.value(b, ty, format!("py_list({place})"));
             let items = self.open_loop(b, &c.args[0])?;
             if items.len() != 1 {
-                return Err(self.err(m, e, "TypeError", "tuples are not supported yet"));
+                return Err(self.err(m, e, "TypeError", "use a comprehension to build a list from several values"));
             }
             let v = self.coerce(b, e, items[0].clone(), elem)?;
             let slot = self.slot(&v);
-            b.line(format!("py_append({}, {slot}, {place});", list.c));
+            if name == "set" {
+                let d = self.desc(elem);
+                b.line(format!("py_set_add({}, {slot}, &{d}, {place});", list.c));
+            } else {
+                b.line(format!("py_append({}, {slot}, {place});", list.c));
+            }
             b.line("}".into());
             if name == "sorted" {
-                let d = self.desc(elem);
-                b.line(format!("py_sort({}, &{d}, {reverse}, {place});", list.c));
+                self.sort(b, e, &list, by, &reverse)?;
             }
             return Ok(list);
+        }
+        if name == "set" && c.args.is_empty() {
+            let key = self.scoped(b, e, "emptyset");
+            let elem = self.t.var(format!("{key}e"));
+            let ty = self.t.keyed(key, K::Set(elem));
+            return Ok(self.value(b, ty, format!("py_list({place})")));
+        }
+        if matches!(name, "map" | "filter") && c.args.len() == 2 {
+            // These give a list, not a lazy iterator.
+            let f = self.expr(b, &c.args[0])?;
+            let key = self.scoped(b, e, "map");
+            let elem = self.t.var(format!("{key}e"));
+            let ty = self.t.keyed(key, K::List(elem));
+            let list = self.value(b, ty, format!("py_list({place})"));
+            let items = self.open_loop(b, &c.args[1])?;
+            let item = items[0].clone();
+            let made = self.apply(b, e, &f, vec![item.clone()])?;
+            if name == "map" {
+                let made = self.coerce(b, e, made, elem)?;
+                let slot = self.slot(&made);
+                b.line(format!("py_append({}, {slot}, {place});", list.c));
+            } else {
+                let item = self.coerce(b, e, item, elem)?;
+                let (test, slot) = (self.truth(&made), self.slot(&item));
+                b.line(format!("if ({test}) py_append({}, {slot}, {place});", list.c));
+            }
+            b.line("}".into());
+            return Ok(list);
+        }
+        if name == "isinstance" && c.args.len() == 2 {
+            let v = self.expr(b, &c.args[0])?;
+            let wanted: Vec<&Expr> = match &c.args[1] {
+                Expr::Tuple(t) => t.elts.iter().collect(),
+                other => vec![other],
+            };
+            let K::Class(_) = self.kind(b, e, v.ty)? else {
+                return Ok(val("0", BOOL));
+            };
+            let mut tests = vec!["0".to_string()];
+            for w in wanted {
+                let K::Class(k) = dotted(w).and_then(|n| self.named_type(m, &n)).map_or(K::Var, |t| self.t.kind(t)) else {
+                    return Err(self.err(m, w, "TypeError", "isinstance() needs a class of yours"));
+                };
+                for sub in 0..self.classes.len() {
+                    if self.t.is_sub(sub, k) {
+                        let ty = self.class_type(sub);
+                        let d = self.desc(ty);
+                        tests.push(format!("({})->desc == &{d}", v.c));
+                    }
+                }
+            }
+            return Ok(self.value(b, BOOL, tests.join(" || ")));
         }
 
         let args = self.args(b, c)?;
         let (lo, hi) = match name {
+            "tuple" => return Err(self.err(m, e, "TypeError", "write a tuple as (a, b); tuple() is not supported")),
             "input" => (0, 1),
             "open" | "round" => (1, 2),
             "min" | "max" => (1, 16),
@@ -2201,7 +3146,7 @@ impl<'a> Compiler<'a> {
                 Ok(self.value(b, BOOL, t))
             }
             "len" => Ok(match self.kind(b, e, first.ty)? {
-                K::Str | K::List(_) => self.value(b, INT, format!("({})->len", first.c)),
+                K::Str | K::List(_) | K::Set(_) | K::Tuple(_) => self.value(b, INT, format!("({})->len", first.c)),
                 K::Dict(..) => self.value(b, INT, format!("({})->keys.len", first.c)),
                 K::Var => val("0", INT),
                 _ => return Err(self.err(m, e, "TypeError", format!("{} has no len()", self.t.name(first.ty)))),
@@ -2242,8 +3187,14 @@ impl<'a> Compiler<'a> {
                 _ => return Err(self.err(m, e, "TypeError", "abs() needs a number")),
             }),
             "sum" | "min" | "max" if args.len() == 1 => {
+                // Over a dict these look at its keys, over a string at its characters.
+                let first = match self.kind(b, e, first.ty)? {
+                    K::Dict(..) | K::Str => self.collect(b, &c.args[0], first)?,
+                    _ => first,
+                };
                 let x = match self.kind(b, e, first.ty)? {
-                    K::List(x) => x,
+                    K::List(x) | K::Set(x) => x,
+                    K::Tuple(t) => self.same_items(b, e, t)?,
                     K::Var => return Ok(self.later(b, e)),
                     _ => return Err(self.err(m, e, "TypeError", format!("{name}() of one value needs a list"))),
                 };
@@ -2257,8 +3208,13 @@ impl<'a> Compiler<'a> {
                         }
                     });
                 }
-                let d = self.desc(x);
                 let want = if name == "min" { -1 } else { 1 };
+                if let Some(f) = by {
+                    let (keys, kd) = self.keys_of(b, e, &first, x, &f)?;
+                    let raw = self.unslot(&format!("py_extreme_by({}, {keys}, &{kd}, {want}, {place})", first.c), x);
+                    return Ok(self.value(b, x, raw));
+                }
+                let d = self.desc(x);
                 let raw = self.unslot(&format!("py_extreme({}, &{d}, {want}, {place})", first.c), x);
                 Ok(self.value(b, x, raw))
             }
@@ -2407,7 +3363,7 @@ pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<String> {
         return Err(Box::new(Error::plain("main.py", "ValueError", format!("your computer is {arch}, which is not supported; call kernel.cpu.arch()"))));
     }
     if arch != "x86-64" && arch != "x86" {
-        if let Some(k) = p.kernel.iter().find(|k| matches!(k.as_str(), "filesys" | "sound" | "http")) {
+        if let Some(k) = p.kernel.iter().find(|k| matches!(k.as_str(), "filesys" | "sound" | "http" | "gui" | "mouse")) {
             return Err(Box::new(Error::plain("main.py", "ImportError", format!("`kernel.{k}` has drivers only for x86-64, not {arch}"))));
         }
     }
@@ -2428,6 +3384,8 @@ pub fn compile(p: &Project) -> Result<Output> {
         strings: Vec::new(),
         descs: BTreeMap::new(),
         thunks: Vec::new(),
+        defaults: BTreeMap::new(),
+        method_class: HashMap::new(),
     };
     c.declare()?;
     // Repeat until nothing new is learned about types, then check everything strictly.

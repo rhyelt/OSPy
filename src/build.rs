@@ -20,6 +20,10 @@ const RUNTIME: &[(&str, &str)] = &[
     ("filesys.c", include_str!("../runtime/filesys.c")),
     ("sound.c", include_str!("../runtime/sound.c")),
     ("http.c", include_str!("../runtime/http.c")),
+    ("screen.c", include_str!("../runtime/screen.c")),
+    ("keyboard.c", include_str!("../runtime/keyboard.c")),
+    ("mouse.c", include_str!("../runtime/mouse.c")),
+    ("gui.c", include_str!("../runtime/gui.c")),
     ("x86.c", include_str!("../runtime/x86.c")),
     ("x86_boot.S", include_str!("../runtime/x86_boot.S")),
     ("arm.c", include_str!("../runtime/arm.c")),
@@ -98,7 +102,7 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     if c.uses.contains("input") {
         units.push("input.c");
     }
-    for (module, unit) in [("time", "time.c"), ("tasks", "tasks.c"), ("filesys", "filesys.c"), ("sound", "sound.c"), ("http", "http.c")] {
+    for (module, unit) in [("time", "time.c"), ("tasks", "tasks.c"), ("filesys", "filesys.c"), ("sound", "sound.c"), ("http", "http.c"), ("screen", "screen.c"), ("keyboard", "keyboard.c"), ("mouse", "mouse.c"), ("gui", "gui.c")] {
         if has(module) {
             units.push(unit);
         }
@@ -129,16 +133,27 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
         "aarch64" => &["--target=aarch64-unknown-none-elf", "-mstrict-align"],
         _ => &["--target=riscv64-unknown-none-elf", "-march=rv64gc", "-mabi=lp64d", "-mcmodel=medany", "-mno-relax"],
     };
-    let mut objects = Vec::new();
-    for file in &sources {
-        let object = format!("{}.o", file.rsplit_once('.').unwrap().0);
-        run(Command::new("clang").current_dir(&work).args(target).args([
-            "-c", "-O1", "-ffreestanding", "-fno-builtin", "-fno-pic", "-fno-math-errno",
-            "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
-            "-ffunction-sections", "-fdata-sections", "-w", file, "-o", &object,
-        ]))?;
-        objects.push(object);
-    }
+    let objects: Vec<String> = sources.iter().map(|f| format!("{}.o", f.rsplit_once('.').unwrap().0)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let jobs = std::thread::available_parallelism().map_or(1, |n| n.get()).min(sources.len());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..jobs)
+            .map(|_| {
+                scope.spawn(|| -> Result<()> {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(file) = sources.get(i) else { return Ok(()) };
+                        run(Command::new("clang").current_dir(&work).args(target).args([
+                            "-c", "-O1", "-ffreestanding", "-fno-builtin", "-fno-pic", "-fno-math-errno",
+                            "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
+                            "-ffunction-sections", "-fdata-sections", "-w", file, "-o", &objects[i],
+                        ]))?;
+                    }
+                })
+            })
+            .collect();
+        workers.into_iter().try_for_each(|w| w.join().expect("compiler thread panicked"))
+    })?;
 
     // Each Python file gets its own section, and .data/.bss are marked for the collector.
     let base = match arch.as_str() {
@@ -153,7 +168,7 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     script.push_str(
         "  .text : { *(.text*) }\n  .rodata : { *(.rodata* .srodata*) }\n  . = ALIGN(4096);\n  _roots_start = .;\n  .data : { *(.data* .sdata*) }\n  \
          . = ALIGN(16);\n  _bss_start = .;\n  .bss : { *(.sbss* .bss*) *(COMMON) . = ALIGN(16); }\n  _bss_end = .;\n  _roots_end = .;\n  \
-         . = ALIGN(4096);\n  .prog (NOLOAD) : { _prog_start = .; . += 1M; _prog_end = .; }\n  .heap (NOLOAD) : { *(.heap) }\n}\n",
+         . = ALIGN(4096);\n  .prog (NOLOAD) : { _prog_start = .; . += 1M; _prog_end = .; }\n  .heap (NOLOAD) : { *(.pagetables) *(.heap) }\n}\n",
     );
     write(&work.join("link.ld"), &script)?;
     let exec = c.uses.contains("exec");
@@ -189,7 +204,12 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     let iso = out.join(format!("{name}.iso"));
     // Fedora and others call it grub2-mkrescue.
     let mkrescue = if Command::new("grub-mkrescue").arg("--version").output().is_ok() { "grub-mkrescue" } else { "grub2-mkrescue" };
-    run(Command::new(mkrescue).arg("-o").arg(&iso).arg(work.join("iso")))?;
+    // Only what the one menu entry needs: the full GRUB is over 30 MB.
+    run(Command::new(mkrescue)
+        .args(["--install-modules=multiboot2 normal", "--locales=", "--fonts=", "--themes="])
+        .arg("-o")
+        .arg(&iso)
+        .arg(work.join("iso")))?;
 
     let mut report = format!("Built {} ({arch})\nKernel modules: {kernel_modules}", iso.display());
     let mut qemu = format!("qemu-system-x86_64 -cdrom {}", iso.display());

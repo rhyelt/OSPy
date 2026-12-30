@@ -8,11 +8,14 @@ header:
     .long 8
 header_end:
 
-.section .bss
+/* Outside the collector's roots: page table entries look like heap pointers. */
+.section .pagetables, "aw", @nobits
 .align 4096
 pml4: .skip 4096
 pdpt: .skip 4096
 pd:   .skip 16384
+
+.section .bss
 .align 16
 .global py_stack
 py_stack: .skip 1048576
@@ -42,6 +45,11 @@ _start:
     cpuid
     testl $0x20000000, %edx
     jz no_long_mode
+    xorl %eax, %eax
+    movl $pml4, %edi
+    movl $6144, %ecx
+    cld
+    rep stosl
     movl $pdpt + 3, pml4
     movl $pd + 3, pdpt
     movl $pd + 4099, pdpt + 8

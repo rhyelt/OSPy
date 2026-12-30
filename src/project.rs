@@ -27,8 +27,8 @@ pub struct Project {
     pub kernel: BTreeSet<String>,
 }
 
-pub const KERNEL_READY: &[&str] = &["time", "filesys", "cpu", "sound", "http", "tasks"];
-const KERNEL_PLANNED: &[&str] = &["keyboard", "memory", "disk", "screen"];
+pub const KERNEL_READY: &[&str] = &["time", "filesys", "cpu", "sound", "http", "tasks", "screen", "gui", "keyboard", "mouse"];
+const KERNEL_PLANNED: &[&str] = &["memory", "disk"];
 
 pub fn load(root: &Path) -> Result<Project> {
     if root.join("kernel").is_dir() || root.join("kernel.py").is_file() {

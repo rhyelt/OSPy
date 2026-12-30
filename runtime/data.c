@@ -11,13 +11,15 @@ void py_append(List *l, u64 v, const char *file, int line) {
     }
     l->items[l->len++] = v;
 }
+/* Anything that moves items makes the hash table stale. */
+static void forget(List *l) { l->index = 0; l->slots = l->indexed = 0; }
 static i64 pos(const List *l, i64 i, const char *file, int line) {
     if (i < 0) i += l->len;
     if (i < 0 || i >= l->len) py_fail("IndexError", "list index out of range", file, line);
     return i;
 }
 u64 py_get(const List *l, i64 i, const char *file, int line) { return l->items[pos(l, i, file, line)]; }
-void py_set(List *l, i64 i, u64 v, const char *file, int line) { l->items[pos(l, i, file, line)] = v; }
+void py_set(List *l, i64 i, u64 v, const char *file, int line) { l->items[pos(l, i, file, line)] = v; forget(l); }
 void py_extend(List *l, const List *more, const char *file, int line) {
     i64 n = more->len;
     for (i64 i = 0; i < n; i++) py_append(l, more->items[i], file, line);
@@ -38,6 +40,7 @@ u64 py_pop_at(List *l, i64 i, const char *file, int line) {
     u64 v = l->items[i];
     for (; i + 1 < l->len; i++) l->items[i] = l->items[i + 1];
     l->len--;
+    forget(l);
     return v;
 }
 void py_insert(List *l, i64 i, u64 v, const char *file, int line) {
@@ -47,11 +50,23 @@ void py_insert(List *l, i64 i, u64 v, const char *file, int line) {
     py_append(l, v, file, line);
     for (i64 j = l->len - 1; j > i; j--) l->items[j] = l->items[j - 1];
     l->items[i] = v;
+    forget(l);
 }
 _Bool py_eq(u64 a, u64 b, const Desc *d) {
     switch (d->kind) {
     case D_FLOAT: return py_s2f(a) == py_s2f(b);
     case D_STR: return py_str_cmp((const Str *)a, (const Str *)b) == 0;
+    case D_TUPLE: {
+        const List *x = (const List *)a, *y = (const List *)b;
+        for (int i = 0; i < d->n; i++) if (!py_eq(x->items[i], y->items[i], d->items[i])) return 0;
+        return 1;
+    }
+    case D_SET: {
+        const List *x = (const List *)a, *y = (const List *)b;
+        if (x->len != y->len) return 0;
+        for (i64 i = 0; i < x->len; i++) if (py_find_hashed((List *)y, x->items[i], d->a) < 0) return 0;
+        return 1;
+    }
     case D_LIST: {
         const List *x = (const List *)a, *y = (const List *)b;
         if (x->len != y->len) return 0;
@@ -71,11 +86,66 @@ _Bool py_eq(u64 a, u64 b, const Desc *d) {
 }
 int py_order(u64 a, u64 b, const Desc *d) {
     if (d->kind == D_STR) return py_str_cmp((const Str *)a, (const Str *)b);
+    if (d->kind == D_TUPLE || d->kind == D_LIST) {
+        const List *x = (const List *)a, *y = (const List *)b;
+        for (i64 i = 0; i < x->len && i < y->len; i++) {
+            int c = py_order(x->items[i], y->items[i], d->kind == D_TUPLE ? d->items[i] : d->a);
+            if (c) return c;
+        }
+        return x->len < y->len ? -1 : x->len > y->len;
+    }
     if (d->kind == D_FLOAT) return py_s2f(a) < py_s2f(b) ? -1 : py_s2f(a) > py_s2f(b);
     return (i64)a < (i64)b ? -1 : (i64)a > (i64)b;
 }
 i64 py_list_find(const List *l, u64 v, const Desc *d) {
     for (i64 i = 0; i < l->len; i++) if (py_eq(l->items[i], v, d)) return i;
+    return -1;
+}
+static u64 mix(u64 x) {
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
+    return x ^ (x >> 33);
+}
+/* Equal values give equal hashes; kinds that can't be hashed cheaply share one. */
+static u64 hash(u64 v, const Desc *d) {
+    switch (d->kind) {
+    case D_STR: {
+        const Str *s = (const Str *)v;
+        u64 h = 1469598103934665603ULL;
+        for (i64 i = 0; i < s->len; i++) h = (h ^ (u8)s->data[i]) * 1099511628211ULL;
+        return h;
+    }
+    case D_FLOAT: return py_s2f(v) == 0 ? 0 : mix(v);
+    case D_TUPLE: {
+        const List *t = (const List *)v;
+        u64 h = 17;
+        for (int i = 0; i < d->n; i++) h = mix(h ^ hash(t->items[i], d->items[i]));
+        return h;
+    }
+    case D_LIST: case D_DICT: case D_SET: return 0;
+    default: return mix(v);
+    }
+}
+static void put(List *l, i64 item, const Desc *d) {
+    u64 at = hash(l->items[item], d) & (l->slots - 1);
+    while (l->index[at]) at = (at + 1) & (l->slots - 1);
+    l->index[at] = (u32)item + 1;
+}
+/* py_list_find for dicts and sets, whose items are unique and only appended or removed. */
+i64 py_find_hashed(List *l, u64 v, const Desc *d) {
+    if (l->len < 9) return py_list_find(l, v, d);
+    if (l->indexed > l->len || l->len * 2 > l->slots) {
+        i64 slots = 32;
+        while (slots < l->len * 4) slots *= 2;
+        l->index = py_alloc(slots * sizeof(u32), "?", 0);
+        l->slots = slots;
+        l->indexed = 0;
+    }
+    while (l->indexed < l->len) put(l, l->indexed++, d);
+    for (u64 at = hash(v, d) & (l->slots - 1); l->index[at]; at = (at + 1) & (l->slots - 1)) {
+        i64 i = l->index[at] - 1;
+        if (i < l->len && py_eq(l->items[i], v, d)) return i;
+    }
     return -1;
 }
 i64 py_list_index(const List *l, u64 v, const Desc *d, const char *file, int line) {
@@ -93,6 +163,7 @@ void py_remove(List *l, u64 v, const Desc *d, const char *file, int line) {
 }
 void py_reverse(List *l) {
     for (i64 i = 0, j = l->len - 1; i < j; i++, j--) { u64 t = l->items[i]; l->items[i] = l->items[j]; l->items[j] = t; }
+    forget(l);
 }
 /* Stable merge sort, like Python's sort. */
 static void merge(u64 *a, u64 *tmp, i64 n, const Desc *d, int sign) {
@@ -106,6 +177,7 @@ static void merge(u64 *a, u64 *tmp, i64 n, const Desc *d, int sign) {
 }
 void py_sort(List *l, const Desc *d, _Bool reverse, const char *file, int line) {
     merge(l->items, py_alloc(l->len * 8 + 8, file, line), l->len, d, reverse ? -1 : 1);
+    forget(l);
 }
 i64 py_sum(const List *l, const char *file, int line) {
     i64 s = 0;
@@ -126,24 +198,24 @@ u64 py_extreme(const List *l, const Desc *d, int want, const char *file, int lin
 
 static const Str *quoted(u64 v, const Desc *d, const char *file, int line);
 Dict *py_dict(const char *file, int line) { return py_alloc(sizeof(Dict), file, line); }
-_Bool py_dict_has(const Dict *m, u64 k, const Desc *kd) { return py_list_find(&m->keys, k, kd) >= 0; }
+_Bool py_dict_has(const Dict *m, u64 k, const Desc *kd) { return py_find_hashed((List *)&m->keys, k, kd) >= 0; }
 void py_dict_set(Dict *m, u64 k, u64 v, const Desc *kd, const char *file, int line) {
-    i64 i = py_list_find(&m->keys, k, kd);
+    i64 i = py_find_hashed((List *)&m->keys, k, kd);
     if (i >= 0) m->vals.items[i] = v;
     else { py_append(&m->keys, k, file, line); py_append(&m->vals, v, file, line); }
 }
 u64 py_dict_get(const Dict *m, u64 k, const Desc *kd, const char *file, int line) {
-    i64 i = py_list_find(&m->keys, k, kd);
+    i64 i = py_find_hashed((List *)&m->keys, k, kd);
     if (i < 0) py_raise("KeyError", quoted(k, kd, file, line), file, line);
     return m->vals.items[i];
 }
 u64 py_dict_get_or(const Dict *m, u64 k, u64 other, const Desc *kd) {
-    i64 i = py_list_find(&m->keys, k, kd);
+    i64 i = py_find_hashed((List *)&m->keys, k, kd);
     return i < 0 ? other : m->vals.items[i];
 }
 u64 py_dict_pop(Dict *m, u64 k, const Desc *kd, const char *file, int line) {
     u64 v = py_dict_get(m, k, kd, file, line);
-    i64 i = py_list_find(&m->keys, k, kd);
+    i64 i = py_find_hashed((List *)&m->keys, k, kd);
     py_pop_at(&m->keys, i, file, line);
     py_pop_at(&m->vals, i, file, line);
     return v;
@@ -166,14 +238,29 @@ const Str *py_repr(u64 v, const Desc *d, const char *file, int line) {
     case D_BOOL: return text(v ? "True" : "False", file, line);
     case D_STR: return (const Str *)v;
     case D_NONE: return text("None", file, line);
+    case D_FUNC: return text("<function>", file, line);
+    case D_TUPLE: {
+        const List *t = (const List *)v;
+        const Str *r = text("(", file, line);
+        for (i64 i = 0; i < t->len; i++) {
+            if (i) r = py_concat(r, text(", ", file, line), file, line);
+            r = py_concat(r, quoted(t->items[i], d->items[i], file, line), file, line);
+        }
+        return py_concat(r, text(t->len == 1 ? ",)" : ")", file, line), file, line);
+    }
+    case D_SET:
+        if (!((const List *)v)->len) return text("set()", file, line);
+        /* fall through to the list printer with braces */
+        goto sequence;
     case D_OBJ:
+        d = *(const Desc *const *)v; /* the object's real class */
         if (d->str) return d->str((void *)v);
         return py_concat(py_concat(text("<", file, line), text(d->name, file, line), file, line),
                          text(" object>", file, line), file, line);
-    default: {
-        int dict = d->kind == D_DICT;
+    default: sequence: {
+        int dict = d->kind == D_DICT, braces = dict || d->kind == D_SET;
         const List *keys = dict ? &((const Dict *)v)->keys : (const List *)v;
-        const Str *r = text(dict ? "{" : "[", file, line);
+        const Str *r = text(braces ? "{" : "[", file, line);
         for (i64 i = 0; i < keys->len; i++) {
             if (i) r = py_concat(r, text(", ", file, line), file, line);
             r = py_concat(r, quoted(keys->items[i], d->a, file, line), file, line);
@@ -182,7 +269,54 @@ const Str *py_repr(u64 v, const Desc *d, const char *file, int line) {
                 r = py_concat(r, quoted(((const Dict *)v)->vals.items[i], d->b, file, line), file, line);
             }
         }
-        return py_concat(r, text(dict ? "}" : "]", file, line), file, line);
+        return py_concat(r, text(braces ? "}" : "]", file, line), file, line);
     }
     }
+}
+
+void py_unpack(const List *l, i64 n, const char *file, int line) {
+    if (l->len != n) py_fail("ValueError", "wrong number of values to unpack", file, line);
+}
+void py_set_add(List *s, u64 v, const Desc *d, const char *file, int line) {
+    if (py_find_hashed(s, v, d) < 0) py_append(s, v, file, line);
+}
+void py_set_discard(List *s, u64 v, const Desc *d) {
+    i64 i = py_find_hashed(s, v, d);
+    if (i >= 0) py_pop_at(s, i, "?", 0);
+}
+/* op: '|' union, '&' intersection, '-' difference, '^' symmetric difference */
+List *py_set_op(const List *a, const List *b, int op, const Desc *d, const char *file, int line) {
+    List *r = py_list(file, line);
+    for (i64 i = 0; i < a->len; i++) {
+        int there = py_find_hashed((List *)b, a->items[i], d) >= 0;
+        if (op == '|' || (op == '&') == there) py_append(r, a->items[i], file, line);
+    }
+    if (op == '|' || op == '^')
+        for (i64 i = 0; i < b->len; i++)
+            if (py_find_hashed((List *)a, b->items[i], d) < 0) py_append(r, b->items[i], file, line);
+    return r;
+}
+static void merge_by(u64 *a, u64 *k, u64 *ta, u64 *tk, i64 n, const Desc *d, int sign) {
+    if (n < 2) return;
+    i64 m = n / 2, i = 0, j = m, x = 0;
+    merge_by(a, k, ta, tk, m, d, sign);
+    merge_by(a + m, k + m, ta, tk, n - m, d, sign);
+    while (i < m && j < n) {
+        i64 from = sign * py_order(k[j], k[i], d) < 0 ? j++ : i++;
+        ta[x] = a[from]; tk[x++] = k[from];
+    }
+    while (i < m) { ta[x] = a[i]; tk[x++] = k[i++]; }
+    for (i64 y = 0; y < x; y++) a[y] = ta[y], k[y] = tk[y];
+}
+/* sort(key=...): `keys` holds the key of each item and is reordered with it. */
+void py_sort_by(List *l, const List *keys, const Desc *kd, _Bool reverse, const char *file, int line) {
+    u64 *ta = py_alloc(l->len * 8 + 8, file, line), *tk = py_alloc(l->len * 8 + 8, file, line);
+    merge_by(l->items, keys->items, ta, tk, l->len, kd, reverse ? -1 : 1);
+    forget(l);
+}
+u64 py_extreme_by(const List *l, const List *keys, const Desc *kd, int want, const char *file, int line) {
+    if (!l->len) py_fail("ValueError", "min() or max() of an empty list", file, line);
+    i64 best = 0;
+    for (i64 i = 1; i < l->len; i++) if (py_order(keys->items[i], keys->items[best], kd) == want) best = i;
+    return l->items[best];
 }

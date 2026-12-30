@@ -2,8 +2,25 @@
 #include "runtime.h"
 
 typedef __SIZE_TYPE__ usize;
-void *memcpy(void *d, const void *s, usize n) { u8 *a = d; const u8 *b = s; while (n--) *a++ = *b++; return d; }
-void *memset(void *d, int c, usize n) { u8 *a = d; while (n--) *a++ = (u8)c; return d; }
+void *memcpy(void *d, const void *s, usize n) {
+    u8 *a = d;
+    const u8 *b = s;
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("rep movsb" : "+D"(a), "+S"(b), "+c"(n) : : "memory");
+#else
+    while (n--) *a++ = *b++;
+#endif
+    return d;
+}
+void *memset(void *d, int c, usize n) {
+    u8 *a = d;
+#if defined(__x86_64__) || defined(__i386__)
+    __asm__ volatile("rep stosb" : "+D"(a), "+c"(n) : "a"(c) : "memory");
+#else
+    while (n--) *a++ = (u8)c;
+#endif
+    return d;
+}
 void *memmove(void *d, const void *s, usize n) {
     u8 *a = d; const u8 *b = s;
     if (a < b) while (n--) *a++ = *b++;
@@ -11,10 +28,11 @@ void *memmove(void *d, const void *s, usize n) {
     return d;
 }
 
-void con_write(const char *s, i64 n) { for (i64 i = 0; i < n; i++) hw_putc(s[i]); }
+__attribute__((weak)) void con_write(const char *s, i64 n) { for (i64 i = 0; i < n; i++) hw_putc(s[i]); }
 void con_puts(const char *s) { while (*s) hw_putc(*s++); }
 
 void (*py_idle)(void);
+void (*py_before_crash)(void);
 ExcState py_state;
 
 _Noreturn void py_halt(void) { hw_halt(); }
@@ -29,6 +47,7 @@ _Noreturn void py_throw(Exc e) {
         py_state.depth = h->depth;
         py_longjmp(h->ctx);
     }
+    if (py_before_crash) py_before_crash();
     char num[12]; int n = 0, line = e.line;
     do { num[n++] = '0' + line % 10; line /= 10; } while (line);
     con_puts("\n"); con_puts(e.file); con_puts(":");
@@ -354,42 +373,7 @@ const Str *py_chr(i64 v, const char *file, int line) {
     char c = (char)v;
     return py_str_new(&c, 1, file, line);
 }
-#define OVERFLOW py_fail("OverflowError", "integer does not fit in 64 bits", file, line)
-i64 py_add(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_add_overflow(a, b, &r)) OVERFLOW; return r; }
-i64 py_sub(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_sub_overflow(a, b, &r)) OVERFLOW; return r; }
-i64 py_mul(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_mul_overflow(a, b, &r)) OVERFLOW; return r; }
 #define ZERO py_fail("ZeroDivisionError", "division or modulo by zero", file, line)
-i64 py_div(i64 a, i64 b, const char *file, int line) {
-    if (!b) ZERO;
-    if (b == -1) return py_sub(0, a, file, line);
-    i64 q = a / b;
-    return (a % b && (a < 0) != (b < 0)) ? q - 1 : q;
-}
-i64 py_mod(i64 a, i64 b, const char *file, int line) {
-    if (!b) ZERO;
-    if (b == -1) return 0;
-    i64 r = a % b;
-    return (r && (r < 0) != (b < 0)) ? r + b : r;
-}
-i64 py_pow(i64 a, i64 b, const char *file, int line) {
-    if (b < 0) py_fail("ValueError", "negative exponents need a float", file, line);
-    i64 r = 1;
-    while (b) {
-        if (b & 1) r = py_mul(r, a, file, line);
-        if (b >>= 1) a = py_mul(a, a, file, line);
-    }
-    return r;
-}
-i64 py_shl(i64 a, i64 b, const char *file, int line) {
-    if (b < 0) py_fail("ValueError", "negative shift count", file, line);
-    if (!a) return 0;
-    if (b > 62) OVERFLOW;
-    return py_mul(a, 1LL << b, file, line);
-}
-i64 py_shr(i64 a, i64 b, const char *file, int line) {
-    if (b < 0) py_fail("ValueError", "negative shift count", file, line);
-    return a >> (b > 63 ? 63 : b);
-}
 double py_fdiv(double a, double b, const char *file, int line) { if (b == 0) ZERO; return a / b; }
 static double ffloor(double v) {
     if (!(v > -4.5e15 && v < 4.5e15)) return v;

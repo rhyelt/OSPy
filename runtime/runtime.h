@@ -6,16 +6,22 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 
 typedef struct { i64 len; const char *data; } Str;
-typedef struct { const Str *content; const Str *path; int mode, closed; } File;
-typedef struct { i64 len, cap; u64 *items; } List;
+typedef struct { const Str *content; const Str *path; int mode, closed; i64 cap; } File;
+/* index: hash table over items, kept only by dicts and sets. */
+typedef struct { i64 len, cap; u64 *items; u32 *index; i64 slots, indexed; } List;
+static inline void py_clear(List *l) { l->len = l->indexed = l->slots = 0; l->index = 0; }
 typedef struct Desc Desc;
 struct Desc {
     int kind;                 /* one of D_* */
     const Desc *a, *b;        /* list element, or dict key and value */
     const char *name;         /* class name */
     const Str *(*str)(void *);/* class __str__ */
+    const Desc *const *items; /* tuple element types */
+    int n;
 };
-enum { D_INT, D_FLOAT, D_BOOL, D_STR, D_LIST, D_DICT, D_OBJ, D_NONE };
+enum { D_INT, D_FLOAT, D_BOOL, D_STR, D_LIST, D_DICT, D_OBJ, D_NONE, D_TUPLE, D_SET, D_FUNC };
+/* A function value: its code, then the variables it captured. */
+typedef struct { void *fn; u64 cap[]; } Closure;
 typedef struct { List keys, vals; } Dict; /* ponytail: linear lookup; hash when dicts get big */
 
 /* ----- provided by the CPU specific file ----- */
@@ -89,14 +95,6 @@ i64 py_int_float(double v, const char *file, int line);
 i64 py_round(double v, const char *file, int line);
 i64 py_ord(const Str *s, const char *file, int line);
 const Str *py_chr(i64 v, const char *file, int line);
-i64 py_add(i64 a, i64 b, const char *file, int line);
-i64 py_sub(i64 a, i64 b, const char *file, int line);
-i64 py_mul(i64 a, i64 b, const char *file, int line);
-i64 py_div(i64 a, i64 b, const char *file, int line);
-i64 py_mod(i64 a, i64 b, const char *file, int line);
-i64 py_pow(i64 a, i64 b, const char *file, int line);
-i64 py_shl(i64 a, i64 b, const char *file, int line);
-i64 py_shr(i64 a, i64 b, const char *file, int line);
 double py_fdiv(double a, double b, const char *file, int line);
 double py_ffloordiv(double a, double b, const char *file, int line);
 double py_fmod(double a, double b, const char *file, int line);
@@ -116,6 +114,7 @@ void py_extend(List *l, const List *more, const char *file, int line);
 u64 py_pop_at(List *l, i64 i, const char *file, int line);
 void py_insert(List *l, i64 i, u64 v, const char *file, int line);
 i64 py_list_find(const List *l, u64 v, const Desc *d);
+i64 py_find_hashed(List *l, u64 v, const Desc *d);
 i64 py_list_index(const List *l, u64 v, const Desc *d, const char *file, int line);
 i64 py_list_count(const List *l, u64 v, const Desc *d);
 void py_remove(List *l, u64 v, const Desc *d, const char *file, int line);
@@ -134,6 +133,26 @@ u64 py_dict_get_or(const Dict *m, u64 k, u64 other, const Desc *kd);
 _Bool py_dict_has(const Dict *m, u64 k, const Desc *kd);
 u64 py_dict_pop(Dict *m, u64 k, const Desc *kd, const char *file, int line);
 
+void py_unpack(const List *l, i64 n, const char *file, int line);
+void py_set_add(List *s, u64 v, const Desc *d, const char *file, int line);
+void py_set_discard(List *s, u64 v, const Desc *d);
+List *py_set_op(const List *a, const List *b, int op, const Desc *d, const char *file, int line);
+void py_sort_by(List *l, const List *keys, const Desc *kd, _Bool reverse, const char *file, int line);
+u64 py_extreme_by(const List *l, const List *keys, const Desc *kd, int want, const char *file, int line);
+
+/* ----- screen hooks, provided by the CPU specific file ----- */
+void hw_clear(void);
+void hw_color(int fg, int bg);
+void hw_goto(int x, int y);
+void hw_cursor(_Bool visible);
+int hw_column(void);
+int hw_row(void);
+extern void (*py_before_crash)(void);
+
+/* special keys returned by hw_getc */
+enum { KEY_UP = 0x80, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END, KEY_PAGEUP, KEY_PAGEDOWN, KEY_INSERT, KEY_DELETE,
+       KEY_F1, KEY_F12 = KEY_F1 + 11 };
+
 /* ----- optional modules ----- */
 const Str *py_input(const Str *prompt, const char *file, int line);
 const Str *k_time_now(const char *file, int line);
@@ -146,6 +165,45 @@ const Str *py_read(File *f, const char *file, int line);
 void py_write(File *f, const Str *s, const char *file, int line);
 void py_close(File *f);
 int fs_load(const char *path, u8 *to, i64 max, const char *file, int line);
+void k_fs_mkdir(const Str *dir, const Str *name, const char *file, int line);
+void k_fs_mkfile(const Str *dir, const Str *name, const char *file, int line);
+void k_fs_rmdir(const Str *path, const char *file, int line);
+void k_fs_rmfile(const Str *path, const char *file, int line);
+List *k_fs_ls(const Str *path, const char *file, int line);
+void k_fs_write(const Str *path, const Str *content, const char *file, int line);
+const Str *k_fs_read(const Str *path, const char *file, int line);
+void k_fs_cd(const Str *path, const char *file, int line);
+const Str *k_fs_cwd(const char *file, int line);
+_Bool k_fs_exists(const Str *path, const char *file, int line);
+_Bool k_fs_isdir(const Str *path, const char *file, int line);
+void k_screen_clear(const char *file, int line);
+void k_screen_color(const Str *fg, const Str *bg, const char *file, int line);
+void k_screen_move(i64 x, i64 y, const char *file, int line);
+void k_screen_put(i64 x, i64 y, const Str *s, const char *file, int line);
+i64 k_screen_width(const char *file, int line);
+i64 k_screen_height(const char *file, int line);
+i64 k_screen_x(const char *file, int line);
+i64 k_screen_y(const char *file, int line);
+void k_screen_cursor(_Bool visible, const char *file, int line);
+const Str *k_keyboard_key(const char *file, int line);
+const Str *k_keyboard_poll(const char *file, int line);
+i64 k_mouse_x(const char *file, int line);
+i64 k_mouse_y(const char *file, int line);
+_Bool k_mouse_left(const char *file, int line);
+_Bool k_mouse_right(const char *file, int line);
+_Bool k_mouse_middle(const char *file, int line);
+void mouse_bounds(int width, int height, int cell_x, int cell_y);
+void k_gui_start(i64 width, i64 height, const char *file, int line);
+void k_gui_stop(const char *file, int line);
+void k_gui_clear(i64 color, const char *file, int line);
+void k_gui_pixel(i64 x, i64 y, i64 color, const char *file, int line);
+void k_gui_rect(i64 x, i64 y, i64 w, i64 h, i64 color, const char *file, int line);
+void k_gui_line(i64 x0, i64 y0, i64 x1, i64 y1, i64 color, const char *file, int line);
+void k_gui_circle(i64 x, i64 y, i64 r, i64 color, const char *file, int line);
+void k_gui_text(i64 x, i64 y, const Str *s, i64 color, const char *file, int line);
+void k_gui_show(const char *file, int line);
+i64 k_gui_width(const char *file, int line);
+i64 k_gui_height(const char *file, int line);
 void k_sound_beep(i64 freq, i64 ms, const char *file, int line);
 void k_sound_play(const Str *path, const char *file, int line);
 const Str *k_http_get(const Str *url, const char *file, int line);
@@ -154,3 +212,43 @@ void k_tasks_spawn(void (*fn)(void *), void *arg, const char *file, int line);
 void k_tasks_run(const char *file, int line);
 void k_tasks_pause(const char *file, int line);
 void k_tasks_exec(const Str *path, const char *file, int line);
+
+/* ----- integer maths with Python's rules ----- */
+#define OVERFLOW py_fail("OverflowError", "integer does not fit in 64 bits", file, line)
+static inline static inline i64 py_add(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_add_overflow(a, b, &r)) OVERFLOW; return r; }
+static inline i64 py_sub(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_sub_overflow(a, b, &r)) OVERFLOW; return r; }
+static inline i64 py_mul(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_mul_overflow(a, b, &r)) OVERFLOW; return r; }
+#define PY_ZERO py_fail("ZeroDivisionError", "division or modulo by zero", file, line)
+static inline i64 py_div(i64 a, i64 b, const char *file, int line) {
+    if (!b) PY_ZERO;
+    if (b == -1) return py_sub(0, a, file, line);
+    i64 q = a / b;
+    return (a % b && (a < 0) != (b < 0)) ? q - 1 : q;
+}
+static inline i64 py_mod(i64 a, i64 b, const char *file, int line) {
+    if (!b) PY_ZERO;
+    if (b == -1) return 0;
+    i64 r = a % b;
+    return (r && (r < 0) != (b < 0)) ? r + b : r;
+}
+static inline i64 py_pow(i64 a, i64 b, const char *file, int line) {
+    if (b < 0) py_fail("ValueError", "negative exponents need a float", file, line);
+    i64 r = 1;
+    while (b) {
+        if (b & 1) r = py_mul(r, a, file, line);
+        if (b >>= 1) a = py_mul(a, a, file, line);
+    }
+    return r;
+}
+static inline i64 py_shl(i64 a, i64 b, const char *file, int line) {
+    if (b < 0) py_fail("ValueError", "negative shift count", file, line);
+    if (!a) return 0;
+    if (b > 62) OVERFLOW;
+    return py_mul(a, 1LL << b, file, line);
+}
+static inline i64 py_shr(i64 a, i64 b, const char *file, int line) {
+    if (b < 0) py_fail("ValueError", "negative shift count", file, line);
+    return a >> (b > 63 ? 63 : b);
+}
+#undef OVERFLOW
+#undef PY_ZERO
