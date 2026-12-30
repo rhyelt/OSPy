@@ -42,3 +42,6 @@ Only imported modules are built.
 - `http`: e1000 network card with QEMU/VirtualBox NAT addresses; no `https`.
 - `aarch64` and `riscv64`: QEMU `virt` machine only, serial console, no `filesys`, `sound` or `http`.
 - x86 boots in BIOS mode only. `--32bit` is for x86; `aarch64` and `riscv64` are 64-bit only.
+
+## License
+MIT, see [LICENSE](LICENSE).
