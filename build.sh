@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 
 missing=""
 command -v grub-mkrescue >/dev/null 2>&1 || command -v grub2-mkrescue >/dev/null 2>&1 || missing=" grub-mkrescue"
-for tool in cargo clang ld.lld llvm-nm objcopy xorriso mformat mcopy mdeltree; do
+for tool in cargo clang ld.lld llvm-nm xorriso mformat mcopy mdeltree; do
     command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
 done
 # grub-mkrescue needs the BIOS boot files to make a bootable ISO.
@@ -14,9 +14,9 @@ done
 if [ -n "$missing" ]; then
     echo "Missing:$missing"
     echo "Install them with:"
-    echo "  Arch:          sudo pacman -S --needed rust clang lld llvm binutils grub libisoburn mtools"
-    echo "  Debian/Ubuntu: sudo apt install cargo clang lld llvm binutils grub-pc-bin grub-common xorriso mtools"
-    echo "  Fedora:        sudo dnf install cargo clang lld llvm binutils grub2-pc-modules grub2-tools-extra xorriso mtools"
+    echo "  Arch:          sudo pacman -S --needed rust clang lld llvm grub libisoburn mtools"
+    echo "  Debian/Ubuntu: sudo apt install cargo clang lld llvm grub-pc-bin grub-common xorriso mtools"
+    echo "  Fedora:        sudo dnf install cargo clang lld llvm grub2-pc-modules grub2-tools-extra xorriso mtools"
     exit 1
 fi
 

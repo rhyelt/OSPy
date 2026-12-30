@@ -15,7 +15,7 @@ print("Hello from ospy!")
 print("The time is", time.now())
 print(f"10! = {factorial(10)}")
 
-with open("/system/motd.txt") as f:
+with open("motd.txt") as f:
     print(f.read(), end="")
 
 name = input("Your name? ")

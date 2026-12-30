@@ -5,4 +5,9 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-rustpython-parser = "0.4"
+# num-bigint instead of the default malachite, which takes far longer to compile.
+rustpython-parser = { version = "0.4", default-features = false, features = ["location", "num-bigint"] }
+
+[profile.release]
+strip = true
+panic = "abort"

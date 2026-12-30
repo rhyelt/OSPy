@@ -1,2 +1,4 @@
 target/
 *-build/
+# the compiler writes these beside each .py
+*.bin

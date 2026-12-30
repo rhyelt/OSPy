@@ -15,8 +15,12 @@ On x86 the CPU halts while sleeping or waiting for a key.
 ```python
 import kernel.filesys
 
-kernel.filesys.type("fat32")  # required
+kernel.filesys.type("fat32")  # optional: keep the files on a disk
 ```
+
+The root `/` is your OS folder. Without `type()` it lives in memory and changes are lost at power-off.
+With `type("fat32")` it is a disk image: files the OS creates are kept between builds, and files from the
+folder are copied over again on each build.
 
 | Call | Does |
 | --- | --- |
@@ -30,7 +34,7 @@ kernel.filesys.type("fat32")  # required
 | `cd(path)`, `cwd()` | change or get the current folder |
 | `exists(path)`, `isdir(path)` | check a path |
 
-`open()` also works, with `read`, `write` and `close` (modes `r`, `w`, `a`).
+`open()`, with `read`, `write` and `close` (modes `r`, `w`, `a`), and `run(path)` work without any import.
 
 ## kernel.screen
 Text screen, 80 by 25.
@@ -65,20 +69,21 @@ Keys are the character, or `enter`, `backspace`, `tab`, `esc`, `up`, `down`, `le
 Positions are text cells, or pixels while `kernel.gui` is on.
 
 ## kernel.tasks
-`spawn(func, args...)`, `run()`, `pause()`, `exec("/system/x.bin")`
+`spawn(func, args...)`, `run()`, `pause()`, `exec(path)` (same as `run()`)
 
 ## kernel.sound
-`beep(hz, ms)`, `play("/system/a.wav")`
+`beep(hz, ms)`, `play("a.wav")`
 
 ## kernel.http
 `get(url)`, `post(url, body)`
 
 ## Limits
 - Tasks are cooperative: they switch on `pause()`, `sleep()` or while waiting for input.
-- `exec()` runs the `.bin` of a file that the build compiled, one program at a time.
-- `filesys`: ASCII names, on the first ATA disk.
+- `run()` takes a `.bin` from the same build. Each has its own memory, so programs can run one another,
+  but not one that is already running.
+- `filesys`: ASCII names; `type("fat32")` uses the first ATA disk and is x86 only.
 - `sound`: PC speaker, and AC'97 for WAV files (16-bit).
 - `http`: e1000 network card with QEMU/VirtualBox NAT addresses; no `https`.
 - `gui`: the VirtualBox and QEMU display adapters. `mouse`: PS/2.
-- `filesys`, `gui`, `mouse`, `sound` and `http` are x86 only.
+- `gui`, `mouse`, `sound` and `http` are x86 only.
 - `aarch64` and `riscv64`: QEMU `virt` machine only, with a serial console.

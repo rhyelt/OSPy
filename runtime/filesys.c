@@ -468,15 +468,6 @@ static void save(const Str *path, const Str *s, const char *file, int line) {
     commit(file, line);
 }
 
-int fs_load(const char *path, u8 *to, i64 max, const char *file, int line) {
-    Place p;
-    walk(py_cstr(path), &p, file, line);
-    if (!p.found || p.is_dir) py_fail("FileNotFoundError", path, file, line);
-    if (p.entry.size > max) py_fail("OSError", "file is too big", file, line);
-    load(p.cluster, p.entry.size, to, file, line);
-    return (int)p.entry.size;
-}
-
 File *py_open(const Str *path, const Str *mode, const char *file, int line) {
     char m = mode->len ? mode->data[0] : 'r';
     if ((m != 'r' && m != 'w' && m != 'a') || mode->len > 2 || (mode->len == 2 && mode->data[1] != 't'))

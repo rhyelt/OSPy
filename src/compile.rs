@@ -122,7 +122,7 @@ fn val(c: impl Into<String>, ty: Ty) -> Val {
     Val { c: c.into(), ty }
 }
 
-fn c_string(s: &str) -> String {
+pub fn c_string(s: &str) -> String {
     let mut o = String::from("\"");
     for b in s.bytes() {
         match b {
@@ -659,17 +659,8 @@ impl<'a> Compiler<'a> {
                 "static _Bool done{m};\nvoid init{m}(void) {{\n    if (done{m}) return;\n    done{m} = 1;\n{}}}\n",
                 top.out
             ));
-            for (name, ty) in &self.defaults {
-                let owner = [format!("gd_f{m}_"), format!("gd_m{m}_")];
-                if owner.iter().any(|o| name.starts_with(o.as_str())) {
-                    code = format!("{} {name};\n{code}", self.t.c(*ty));
-                }
-            }
-            for (key, ty) in &self.globals {
-                if key.0 == m {
-                    code = format!("{} g{m}_{};\n_Bool s{m}_{};\n{code}", self.t.c(*ty), key.1, key.1);
-                }
-            }
+            // Where `run()` enters this file's .bin: its top level runs again each time.
+            code.push_str(&format!("__attribute__((section(\".entry\"), used)) void _entry{m}(void) {{\n    done{m} = 0;\n    init{m}();\n}}\n"));
             let lits: String = self.strings[strings_before..].join("");
             let thunks: String = self.thunks[thunks_before..].join("");
             modules.push(format!("#include \"gen.h\"\n{lits}{thunks}{code}"));
@@ -705,6 +696,13 @@ impl<'a> Compiler<'a> {
             header.push_str(&format!("void init{m}(void);\n"));
         }
         let mut types = String::from("#include \"gen.h\"\n");
+        // Variables are defined once, in the kernel: every .bin refers to these.
+        for (name, ty) in &self.defaults {
+            types.push_str(&format!("{} {name};\n", self.t.c(*ty)));
+        }
+        for ((m, name), ty) in &self.globals {
+            types.push_str(&format!("{} g{m}_{name};\n_Bool s{m}_{name};\n", self.t.c(*ty)));
+        }
         for (name, body) in &self.descs {
             header.push_str(&format!("extern const Desc {name};\n"));
             types.push_str(body);
@@ -2629,7 +2627,7 @@ impl<'a> Compiler<'a> {
             "kernel.http.post" => ("k_http_post", &[("url", STR, ""), ("body", STR, "")], STR),
             "kernel.tasks.run" => ("k_tasks_run", NONE_, NONE),
             "kernel.tasks.pause" => ("k_tasks_pause", NONE_, NONE),
-            "kernel.tasks.exec" => ("k_tasks_exec", PATH, NONE),
+            "kernel.tasks.exec" => ("py_run", PATH, NONE),
             "kernel.filesys.mkdir" => ("k_fs_mkdir", DIR_NAME, NONE),
             "kernel.filesys.mkfile" => ("k_fs_mkfile", DIR_NAME, NONE),
             "kernel.filesys.rmdir" => ("k_fs_rmdir", PATH, NONE),
@@ -2671,12 +2669,6 @@ impl<'a> Compiler<'a> {
             "kernel.gui.height" => ("k_gui_height", NONE_, INT),
             _ => return Err(self.err(b.m, e, "AttributeError", format!("`{path}` does not exist"))),
         };
-        if func == "k_sound_play" || func == "k_tasks_exec" {
-            if !self.p.kernel.contains("filesys") {
-                return Err(self.err(b.m, e, "OSError", format!("{path}() needs `import kernel.filesys` and `kernel.filesys.type(\"fat32\")`")));
-            }
-            self.uses.insert(if func == "k_tasks_exec" { "exec" } else { "play" });
-        }
         let given = c.args.len() + c.keywords.len();
         if given > params.len() {
             return Err(self.err(b.m, e, "TypeError", format!("{path}() takes at most {} argument(s)", params.len())));
@@ -3175,6 +3167,7 @@ impl<'a> Compiler<'a> {
             "tuple" => return Err(self.err(m, e, "TypeError", "write a tuple as (a, b); tuple() is not supported")),
             "input" => (0, 1),
             "open" | "round" => (1, 2),
+            "run" => (1, 1),
             "min" | "max" => (1, 16),
             "len" | "str" | "int" | "float" | "bool" | "abs" | "ord" | "chr" | "sum" => (1, 1),
             "eval" | "exec" => return Err(self.err(m, e, "SyntaxError", format!("{name}() is not supported"))),
@@ -3191,10 +3184,12 @@ impl<'a> Compiler<'a> {
                 self.unify(m, e, STR, prompt.ty)?;
                 Ok(self.value(b, STR, format!("py_input({}, {place})", prompt.c)))
             }
+            "run" => {
+                self.unify(m, e, STR, first.ty)?;
+                b.line(format!("py_run({}, {place});", first.c));
+                Ok(val("0", NONE))
+            }
             "open" => {
-                if !self.p.kernel.contains("filesys") {
-                    return Err(self.err(m, e, "OSError", "open() needs a filesystem: add `import kernel.filesys` and `kernel.filesys.type(\"fat32\")`"));
-                }
                 let mode = match args.get(1) {
                     Some(v) => v.clone(),
                     None => self.string(b, e, "r")?,
@@ -3338,7 +3333,8 @@ impl Body {
 pub const ARCHES: &[&str] = &["x86-64", "x86", "aarch64", "riscv64"];
 
 /// Reads `kernel.cpu.arch()` and `kernel.filesys.type()`, which are build settings.
-pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<String> {
+/// The architecture to build for, and whether the files live on a disk.
+pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<(String, bool)> {
     let mut found: Vec<(&str, String, Box<Error>)> = Vec::new();
     for module in &p.modules {
         let mut table: HashMap<String, String> = HashMap::new();
@@ -3407,9 +3403,6 @@ pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<String> {
             fs = Some(value);
         }
     }
-    if p.kernel.contains("filesys") && fs.is_none() {
-        return Err(Box::new(Error::plain("main.py", "ValueError", "kernel.filesys is imported but kernel.filesys.type(\"fat32\") is never called at the top level")));
-    }
     let chosen = arch.is_some();
     let mut arch = arch.unwrap_or_else(|| if host == "x86_64" { "x86-64".into() } else { host.to_string() });
     if let Some(bits) = bits {
@@ -3426,11 +3419,12 @@ pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<String> {
         return Err(Box::new(Error::plain("main.py", "ValueError", format!("your computer is {arch}, which is not supported; call kernel.cpu.arch()"))));
     }
     if arch != "x86-64" && arch != "x86" {
-        if let Some(k) = p.kernel.iter().find(|k| matches!(k.as_str(), "filesys" | "sound" | "http" | "gui" | "mouse")) {
+        let disk = fs.is_some();
+        if let Some(k) = p.kernel.iter().find(|k| matches!(k.as_str(), "sound" | "http" | "gui" | "mouse") || (disk && k.as_str() == "filesys")) {
             return Err(Box::new(Error::plain("main.py", "ImportError", format!("`kernel.{k}` has drivers only for x86-64, not {arch}"))));
         }
     }
-    Ok(arch)
+    Ok((arch, fs.is_some()))
 }
 
 pub fn compile(p: &Project) -> Result<Output> {

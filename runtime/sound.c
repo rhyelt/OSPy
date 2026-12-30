@@ -17,13 +17,14 @@ static struct { u32 addr; u16 samples, flags; } list[32] __attribute__((aligned(
 static u32 le32(const u8 *p) { return p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24; }
 
 void k_sound_play(const Str *path, const char *file, int line) {
-    static u8 wav[4 * 1024 * 1024] __attribute__((section(".heap"), aligned(16)));
     static short pcm[4 * 1024 * 1024] __attribute__((section(".heap"), aligned(16)));
     u32 pci = pci_find(0x8086, 0x2415);
     if (!pci) py_fail("OSError", "no AC'97 sound card found", file, line);
     u16 mix = pci_read(pci, 0x10) & ~3, bus = pci_read(pci, 0x14) & ~3;
 
-    int size = fs_load(path->data, wav, sizeof wav, file, line);
+    const Str *sound = k_fs_read(path, file, line);
+    const u8 *wav = (const u8 *)sound->data;
+    int size = (int)sound->len;
     u32 channels = 0, rate = 0, bits = 0, at = 12, bytes = 0, data = 0;
     if (size < 44 || le32(wav) != 0x46464952 || le32(wav + 8) != 0x45564157) py_fail("ValueError", "not a WAV file", file, line);
     while (at + 8 <= (u32)size) {
@@ -63,6 +64,6 @@ void k_sound_play(const Str *path, const char *file, int line) {
     outb(bus + 0x15, n - 1);
     outb(bus + 0x1B, 1);
     u64 limit = hw_us() + (u64)frames * 1000000 / rate + 1000000;
-    while (!(inw(bus + 0x16) & 2) && hw_us() < limit) if (py_idle) py_idle();
+    while (!(inw(bus + 0x16) & 2) && hw_us() < limit) py_wait();
     outb(bus + 0x1B, 0);
 }

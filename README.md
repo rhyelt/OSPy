@@ -10,9 +10,18 @@ ospy build ./examples/myos/            # 64-bit
 ospy build ./examples/myos/ --32bit    # 32-bit x86
 ```
 
-Output goes to `<folder>-build/` next to the project; the build prints the QEMU command to run it.
+The ISO goes to `<folder>-build/` next to the project; the build prints the QEMU command to run it.
 
-Needs: `clang`, `ld.lld`, `llvm-nm`, `objcopy`, `grub-mkrescue`, `xorriso`, and `mtools` (for `kernel.filesys`).
+## The OS folder
+- The folder is the OS's filesystem. Every `.py` is compiled to a `.bin` beside it; other files are included as they are.
+- The OS starts `main.bin`. `main.py` may be at the top, in `system/`, `sys/` or `main/`, or else in the
+  shallowest subfolder that has one. Imports are looked for beside `main.py`, then at the top.
+- `run("apps/game.bin")` runs another program. It needs no import.
+- Without `kernel.filesys.type("fat32")` the files are held in memory and changes are lost at power-off.
+  With it, they are on a disk image, which the VM needs attached.
+- Hidden files and folders, `__pycache__`, `node_modules`, `target` and `*-build` are left out.
+
+Needs: `clang`, `ld.lld`, `llvm-nm`, `grub-mkrescue`, `xorriso`, and `mtools` (for `kernel.filesys.type`).
 
 ## Language
 - `int` (64-bit), `float`, `bool`, `str`, `list`, `dict`, `set`, tuples and unpacking.

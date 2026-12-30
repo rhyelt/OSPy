@@ -166,7 +166,6 @@ File *py_open(const Str *path, const Str *mode, const char *file, int line);
 const Str *py_read(File *f, const char *file, int line);
 void py_write(File *f, const Str *s, const char *file, int line);
 void py_close(File *f);
-int fs_load(const char *path, u8 *to, i64 max, const char *file, int line);
 void k_fs_mkdir(const Str *dir, const Str *name, const char *file, int line);
 void k_fs_mkfile(const Str *dir, const Str *name, const char *file, int line);
 void k_fs_rmdir(const Str *path, const char *file, int line);
@@ -214,7 +213,7 @@ const Str *k_http_post(const Str *url, const Str *body, const char *file, int li
 void k_tasks_spawn(void (*fn)(void *), void *arg, const char *file, int line);
 void k_tasks_run(const char *file, int line);
 void k_tasks_pause(const char *file, int line);
-void k_tasks_exec(const Str *path, const char *file, int line);
+void py_run(const Str *path, const char *file, int line); /* load and run a .bin */
 
 /* ----- integer maths with Python's rules ----- */
 #define OVERFLOW py_fail("OverflowError", "integer does not fit in 64 bits", file, line)

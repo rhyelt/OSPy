@@ -11,7 +11,7 @@ __attribute__((section(".heap"), aligned(16))) static u8 heap[HEAP];
 __attribute__((section(".heap"))) static u8 starts[UNITS / 8];
 __attribute__((section(".heap"))) static u32 marks[MARKS];
 extern u8 py_stack[];
-extern u8 _roots_start[], _roots_end[], _prog_start[], _prog_end[];
+extern u8 _roots_start[], _roots_end[];
 
 /* Every block: 16 byte header {size in units, state} then the data. */
 typedef struct Block { u32 units, state; struct Block *next; } Block;
@@ -57,7 +57,6 @@ static void collect(void) {
         scan(_roots_start, py_stack);
         scan(here, _roots_end);
     } else scan(_roots_start, _roots_end);
-    scan(_prog_start, _prog_end);
     drain();
     while (overflowed) {
         overflowed = 0;
