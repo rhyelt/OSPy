@@ -80,6 +80,10 @@ pub fn load(root: &Path) -> Result<Project> {
             }
             for (dotted, required) in wanted {
                 let parts: Vec<&str> = dotted.split('.').collect();
+                // `typing` only serves hints; the compiler reads those itself.
+                if parts[0] == "typing" && !root.join("typing.py").is_file() {
+                    continue;
+                }
                 if parts[0] == "kernel" {
                     if parts.len() == 1 {
                         continue;

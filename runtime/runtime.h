@@ -252,3 +252,9 @@ static inline i64 py_shr(i64 a, i64 b, const char *file, int line) {
 }
 #undef OVERFLOW
 #undef PY_ZERO
+
+/* Attribute access on an object that may be None. */
+static inline void *py_obj(const void *p, const char *message, const char *file, int line) {
+    if (!p) py_fail("AttributeError", message, file, line);
+    return (void *)p;
+}

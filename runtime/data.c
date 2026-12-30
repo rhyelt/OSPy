@@ -253,6 +253,7 @@ const Str *py_repr(u64 v, const Desc *d, const char *file, int line) {
         /* fall through to the list printer with braces */
         goto sequence;
     case D_OBJ:
+        if (!v) return text("None", file, line);
         d = *(const Desc *const *)v; /* the object's real class */
         if (d->str) return d->str((void *)v);
         return py_concat(py_concat(text("<", file, line), text(d->name, file, line), file, line),

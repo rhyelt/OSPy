@@ -18,6 +18,7 @@ Needs: `clang`, `ld.lld`, `llvm-nm`, `objcopy`, `grub-mkrescue`, `xorriso`, and 
 - `int` (64-bit), `float`, `bool`, `str`, `list`, `dict`, `set`, tuples and unpacking.
 - Functions with default and keyword arguments, `lambda`, and functions passed as values.
 - Classes with single inheritance, `super()` and `isinstance()`.
+- `None` for objects (`Optional[Node]`, `Node | None`), with `is None` and `is not None`: linked lists and trees work.
 - f-strings (`{x:.2f}`), list, set and dict comprehensions, slicing.
 - `try`/`except`/`finally`, `raise`, `assert`, `with`.
 - Imports across files and folders.
@@ -28,6 +29,7 @@ Types are inferred; a variable or parameter keeps one type. Memory is garbage co
 See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 
 ## Limits
+- Only objects of your classes can also be `None`, not numbers, strings or containers. An object attribute that was never set reads as `None`.
 - No nested `def`, decorators, generators, `*args` or multiple inheritance.
 - A `lambda` copies the local variables it uses when it is created.
 - `map()`, `filter()`, `zip()` and `dict.items()` give lists or work only as loop sources, not lazy iterators.

@@ -160,6 +160,10 @@ fn method(m: usize, class: &str, name: &str) -> String {
     format!("m{m}_{}{class}_{name}", class.len())
 }
 
+fn is_none(e: &Expr) -> bool {
+    matches!(e, Expr::Constant(c) if c.value == ast::Constant::None)
+}
+
 fn names_in(e: &Expr, out: &mut BTreeSet<String>) {
     let mut go = |x: &Expr| names_in(x, out);
     match e {
@@ -313,13 +317,29 @@ impl<'a> Compiler<'a> {
         match e {
             Expr::Constant(c) if c.value == ast::Constant::None => Ok(NONE),
             Expr::Constant(c) => match &c.value {
-                ast::Constant::Str(s) => self.named_type(m, s).ok_or_else(|| self.err(m, e, "TypeError", bad())),
+                // A quoted hint: a class name, possibly written as also allowing None.
+                ast::Constant::Str(s) => {
+                    let s = s.trim();
+                    let inner = s.strip_suffix("None").and_then(|x| x.trim_end().strip_suffix('|'))
+                        .or_else(|| s.strip_prefix("None").and_then(|x| x.trim_start().strip_prefix('|')))
+                        .or_else(|| s.strip_prefix("Optional[").and_then(|x| x.strip_suffix(']')));
+                    let ty = self.named_type(m, inner.unwrap_or(s).trim()).ok_or_else(|| self.err(m, e, "TypeError", bad()))?;
+                    if inner.is_some() && !matches!(self.t.kind(ty), K::Class(_)) {
+                        return Err(self.err(m, e, "TypeError", "only objects of your classes can also be None"));
+                    }
+                    Ok(ty)
+                }
                 _ => Err(self.err(m, e, "TypeError", bad())),
             },
             Expr::Name(_) | Expr::Attribute(_) => {
                 dotted(e).and_then(|n| self.named_type(m, &n)).ok_or_else(|| self.err(m, e, "TypeError", bad()))
             }
+            Expr::BinOp(o) if o.op == ast::Operator::BitOr && (is_none(&o.left) || is_none(&o.right)) => {
+                let inner = if is_none(&o.left) { &o.right } else { &o.left };
+                self.object_hint(m, inner)
+            }
             Expr::Subscript(s) => match dotted(&s.value).as_deref() {
+                Some("Optional" | "typing.Optional") => self.object_hint(m, &s.slice),
                 Some("list") => {
                     let elem = self.annotation(m, &s.slice)?;
                     let key = self.key(m, e, "hint");
@@ -351,6 +371,15 @@ impl<'a> Compiler<'a> {
                 _ => Err(self.err(m, e, "TypeError", bad())),
             },
             _ => Err(self.err(m, e, "TypeError", bad())),
+        }
+    }
+
+    /// The class in a hint that also allows None.
+    fn object_hint(&mut self, m: usize, e: &Expr) -> Result<Ty> {
+        let ty = self.annotation(m, e)?;
+        match self.t.kind(ty) {
+            K::Class(_) => Ok(ty),
+            _ => Err(self.err(m, e, "TypeError", "only objects of your classes can also be None")),
         }
     }
 
@@ -469,6 +498,9 @@ impl<'a> Compiler<'a> {
             for stmt in &module.body {
                 let Stmt::ImportFrom(i) = stmt else { continue };
                 let base = i.module.as_ref().map(|x| x.to_string()).unwrap_or_default();
+                if base == "typing" && self.module_index("typing").is_none() {
+                    continue;
+                }
                 for a in &i.names {
                     let name = a.name.to_string();
                     let alias = a.asname.as_ref().map_or(name.clone(), |x| x.to_string());
@@ -766,8 +798,8 @@ impl<'a> Compiler<'a> {
         walk(&f.body, &mut |s| b.has_try |= matches!(s, Stmt::Try(_) | Stmt::With(_)));
         self.stmts(&mut b, &f.body)?;
         let mut gives_value = false;
-        walk(&f.body, &mut |s| gives_value |= matches!(s, Stmt::Return(r) if r.value.is_some()));
-        if !gives_value && !self.t.unify(sig.ret, NONE) {
+        walk(&f.body, &mut |s| gives_value |= matches!(s, Stmt::Return(r) if r.value.as_deref().is_some_and(|v| !is_none(v))));
+        if !gives_value && !matches!(self.t.kind(sig.ret), K::Class(_)) && !self.t.unify(sig.ret, NONE) {
             return Err(self.err(m, f, "TypeError", format!("`{}` never returns a value but its hint says it does", f.name)));
         }
         let place = self.place(m, f);
@@ -781,7 +813,7 @@ impl<'a> Compiler<'a> {
             decls.push_str(&format!("    _Bool {keep}s_{v} = {};\n", b.params.contains(v) as u8));
         }
         let end = match self.t.kind(sig.ret) {
-            K::None | K::Var => "    py_leave();\n    return 0;\n".to_string(),
+            K::None | K::Var | K::Class(_) => "    py_leave();\n    return 0;\n".to_string(),
             _ => format!("    py_fail(\"TypeError\", \"function ended without returning a value\", {place});\n"),
         };
         Ok(format!(
@@ -804,6 +836,9 @@ impl<'a> Compiler<'a> {
 
     /// Makes a value fit a slot of type `want`, turning int into float if needed.
     fn coerce(&mut self, b: &mut Body, node: &impl Ranged, v: Val, want: Ty) -> Result<Val> {
+        if self.t.kind(v.ty) == K::None && matches!(self.t.kind(want), K::Class(_) | K::Var) {
+            return Ok(val("0", want));
+        }
         if self.t.kind(want) == K::Float && matches!(self.t.kind(v.ty), K::Int | K::Bool) {
             return Ok(val(format!("(double)({})", v.c), FLOAT));
         }
@@ -857,7 +892,8 @@ impl<'a> Compiler<'a> {
             K::Str | K::List(_) | K::Set(_) | K::Tuple(_) => format!("(({})->len != 0)", v.c),
             K::Dict(..) => format!("(({})->keys.len != 0)", v.c),
             K::None => "0".into(),
-            K::File | K::Class(_) | K::Func(_) => "1".into(),
+            K::Class(_) => format!("(({}) != 0)", v.c),
+            K::File | K::Func(_) => "1".into(),
             _ => format!("(({}) != 0)", v.c),
         }
     }
@@ -1433,7 +1469,17 @@ impl<'a> Compiler<'a> {
             }
             None => return Err(self.err(b.m, node, "AttributeError", format!("`{}` has no attribute `{name}`", self.classes[c].name))),
         };
-        Ok((format!("({obj})->a_{name}"), ty))
+        if obj == "v_self" {
+            return Ok((format!("({obj})->a_{name}"), ty));
+        }
+        let checked = self.not_none(b, node, obj, name);
+        Ok((format!("((struct C{c} *){checked})->a_{name}"), ty))
+    }
+
+    /// The object, after checking at run time that it is not None.
+    fn not_none(&mut self, b: &Body, node: &impl Ranged, obj: &str, name: &str) -> String {
+        let place = self.place(b.m, node);
+        format!("py_obj({obj}, \"`None` has no attribute `{name}`\", {place})")
     }
 
     fn declare_target(&mut self, b: &mut Body, target: &Expr, ty: Ty) -> Result<()> {
@@ -1456,9 +1502,6 @@ impl<'a> Compiler<'a> {
 
     fn assign(&mut self, b: &mut Body, target: &Expr, v: Val) -> Result<()> {
         let m = b.m;
-        if self.t.kind(v.ty) == K::None {
-            return Err(self.err(m, target, "TypeError", "cannot store None in a variable yet"));
-        }
         match target {
             Expr::Name(n) => {
                 let (slot, flag, ty) = self.variable(b, target, n.id.as_str())?;
@@ -1707,7 +1750,7 @@ impl<'a> Compiler<'a> {
                     K::Class(c) => {
                         let (slot, ty) = self.field(b, e, c, &obj.c, a.attr.as_str(), false)?;
                         let v = self.value(b, ty, slot);
-                        if self.t.is_pointer(ty) {
+                        if self.t.is_pointer(ty) && !matches!(self.t.kind(ty), K::Class(_)) {
                             b.line(format!("py_need({} != 0, \"attribute '{}' was never set\", {place});", v.c, a.attr));
                         }
                         Ok(v)
@@ -1749,7 +1792,7 @@ impl<'a> Compiler<'a> {
                     let test = if o.op == ast::BoolOp::And { test } else { format!("!{test}") };
                     b.line(format!("if ({test}) {{"));
                     let v = self.expr(b, next)?;
-                    self.unify(m, next, first.ty, v.ty)?;
+                    let v = self.coerce(b, next, v, first.ty)?;
                     b.line(format!("{result} = {};", v.c));
                     b.line("}".into());
                 }
@@ -2111,6 +2154,21 @@ impl<'a> Compiler<'a> {
 
     fn compare(&mut self, b: &mut Body, node: &impl Ranged, op: ast::CmpOp, l: &Val, r: &Val) -> Result<String> {
         use ast::CmpOp as C;
+        if matches!(op, C::Is | C::IsNot | C::Eq | C::NotEq) {
+            let (x, y) = (self.t.kind(l.ty), self.t.kind(r.ty));
+            let not = if matches!(op, C::IsNot | C::NotEq) { "!" } else { "" };
+            if x == K::None || y == K::None {
+                let (other, kind) = if x == K::None { (r, y) } else { (l, x) };
+                return Ok(match kind {
+                    K::None => format!("{not}1"),
+                    K::Class(_) | K::Var => format!("{not}({} == 0)", other.c),
+                    _ => format!("{not}0"),
+                });
+            }
+            if let (K::Class(_), K::Class(_), C::Is | C::IsNot) = (x, y, op) {
+                return Ok(format!("{not}((void *){} == (void *){})", l.c, r.c));
+            }
+        }
         let (lk, rk) = (self.kind(b, node, l.ty)?, self.kind(b, node, r.ty)?);
         if matches!(op, C::In | C::NotIn) {
             let not = if op == C::NotIn { "!" } else { "" };
@@ -2151,7 +2209,7 @@ impl<'a> Compiler<'a> {
             C::LtE => "<=",
             C::Gt => ">",
             C::GtE => ">=",
-            _ => return Err(self.err(b.m, node, "SyntaxError", "`is` is not supported yet; use ==")),
+            _ => return Err(self.err(b.m, node, "SyntaxError", "`is` works with None and objects; use == here")),
         };
         let nums = |k: K| matches!(k, K::Int | K::Bool | K::Float);
         if nums(lk) && nums(rk) {
@@ -2238,6 +2296,10 @@ impl<'a> Compiler<'a> {
         let Some(base) = self.find_method(class, name) else {
             return Err(self.err(b.m, e, "AttributeError", format!("`{}` has no method `{name}`", self.classes[class].name)));
         };
+        if obj.c != "v_self" {
+            let checked = self.not_none(b, e, &obj.c, name);
+            b.line(format!("(void){checked};"));
+        }
         let mut others: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for k in 0..self.classes.len() {
             if self.t.is_sub(k, class) {
@@ -3100,7 +3162,7 @@ impl<'a> Compiler<'a> {
                     if self.t.is_sub(sub, k) {
                         let ty = self.class_type(sub);
                         let d = self.desc(ty);
-                        tests.push(format!("({})->desc == &{d}", v.c));
+                        tests.push(format!("({0} && ({0})->desc == &{d})", v.c));
                     }
                 }
             }
