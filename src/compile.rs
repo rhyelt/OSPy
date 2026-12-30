@@ -2660,6 +2660,7 @@ impl<'a> Compiler<'a> {
             "kernel.gui.start" => ("k_gui_start", &[("width", INT, "800"), ("height", INT, "600")], NONE),
             "kernel.gui.stop" => ("k_gui_stop", NONE_, NONE),
             "kernel.gui.show" => ("k_gui_show", NONE_, NONE),
+            "kernel.gui.fps" => ("k_gui_fps", &[("limit", INT, "")], NONE),
             "kernel.gui.clear" => ("k_gui_clear", &[("color", INT, "0")], NONE),
             "kernel.gui.pixel" => ("k_gui_pixel", &[("x", INT, ""), ("y", INT, ""), ("color", INT, "")], NONE),
             "kernel.gui.rect" => ("k_gui_rect", &[("x", INT, ""), ("y", INT, ""), ("width", INT, ""), ("height", INT, ""), ("color", INT, "")], NONE),

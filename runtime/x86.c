@@ -18,18 +18,72 @@ static void set_origin(int o) {
 
 static u64 rdtsc(void) { u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return (u64)hi << 32 | lo; }
 
+/* A 1 kHz timer exists only to wake the CPU from `hlt`. Interrupts stay off
+   except inside hw_idle(), so nothing else ever has to expect one. */
+void irq_timer(void);
+void irq_spurious(void);
+#ifdef __x86_64__
+__asm__(".text\nirq_timer: push %rax\n mov $0x20, %al\n out %al, $0x20\n pop %rax\n iretq\nirq_spurious: iretq\n");
+typedef struct { u16 low, cs; u8 ist, type; u16 mid; u32 high, zero; } Gate;
+#else
+__asm__(".text\nirq_timer: push %eax\n mov $0x20, %al\n out %al, $0x20\n pop %eax\n iret\nirq_spurious: iret\n");
+typedef struct { u16 low, cs; u8 zero, type; u16 mid; } Gate;
+#endif
+static Gate idt[48];
+
+static void gate(int n, void (*handler)(void)) {
+    unsigned long at = (unsigned long)handler;
+    u16 cs;
+    __asm__ volatile("mov %%cs, %0" : "=r"(cs));
+    idt[n] = (Gate){.low = at, .cs = cs, .type = 0x8E, .mid = at >> 16};
+#ifdef __x86_64__
+    idt[n].high = at >> 32;
+#endif
+}
+
+static void timer_init(void) {
+    gate(32, irq_timer);
+    gate(39, irq_spurious);
+    struct __attribute__((packed)) { u16 limit; void *base; } table = {sizeof idt - 1, idt};
+    __asm__ volatile("lidt %0" : : "m"(table));
+    /* Move the interrupt controller off the CPU's exception numbers; let only the timer through. */
+    outb(0x20, 0x11); outb(0xA0, 0x11);
+    outb(0x21, 32); outb(0xA1, 40);
+    outb(0x21, 4); outb(0xA1, 2);
+    outb(0x21, 1); outb(0xA1, 1);
+    outb(0x21, 0xFE); outb(0xA1, 0xFF);
+    outb(0x43, 0x34); outb(0x40, 1193 & 255); outb(0x40, 1193 >> 8);
+}
+
+/* Sleeps the CPU until the next tick, at most 1 ms. */
+void hw_idle(void) { __asm__ volatile("sti; hlt; cli" : : : "memory"); }
+
+static u16 pit_count(void) {
+    outb(0x43, 0x80); /* latch channel 2 */
+    u8 low = inb(0x42);
+    return low | inb(0x42) << 8;
+}
+
 void hw_init(void) {
+    timer_init();
     outb(0x3F9, 0); outb(0x3FB, 0x80); outb(0x3F8, 1); outb(0x3F9, 0);
     outb(0x3FB, 3); outb(0x3FA, 0xC7); outb(0x3FC, 3);
     set_origin(0);
     for (int i = 0; i < 80 * 25; i++) VGA[i] = 0x0720;
     move_cursor();
-    /* Time the CPU's counter against a 10 ms shot of PIT channel 2. */
+    /* Time the CPU's counter against PIT channel 2, by reading how far it has counted:
+       the "shot finished" bit is not reliable in every virtual machine. */
     outb(0x61, (inb(0x61) & ~2) | 1);
-    outb(0x43, 0xB0); outb(0x42, 11932 & 255); outb(0x42, 11932 >> 8);
+    outb(0x43, 0xB4); outb(0x42, 0); outb(0x42, 0);
+    u16 last = pit_count();
     u64 a = rdtsc();
-    while (!(inb(0x61) & 0x20)) {}
-    tsc_per_us = (rdtsc() - a) / 10000;
+    u32 passed = 0; /* 1193182 counts a second, so this is 30 ms */
+    for (u32 tries = 0; passed < 35795 && tries < 10000000; tries++) {
+        u16 now = pit_count();
+        passed += (u16)(last - now);
+        last = now;
+    }
+    tsc_per_us = (rdtsc() - a) / 30000;
     if (!tsc_per_us) tsc_per_us = 1;
     tsc_start = rdtsc();
 }
@@ -153,6 +207,7 @@ char hw_getc(int wait) {
         }
         ps2_pump();
         if (head != tail) return (char)queue[tail++ % sizeof queue];
+        if (wait) hw_idle();
     } while (wait);
     return 0;
 }

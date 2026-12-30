@@ -5,6 +5,10 @@
 #define MAXW 1280
 #define MAXH 1024
 __attribute__((section(".heap"), aligned(16))) static u32 back[MAXW * MAXH];
+/* What the screen currently shows, so show() writes only the rows that changed. */
+__attribute__((section(".heap"), aligned(16))) static u32 front[MAXW * MAXH];
+static int redraw;
+static u64 frame_us = 1000000 / 60, next_frame;
 __attribute__((section(".heap"))) static u8 font[256 * 32];
 static volatile u32 *screen;
 static int width, height, saved;
@@ -77,6 +81,7 @@ void k_gui_start(i64 w, i64 h, const char *file, int line) {
     dispi(1, width); dispi(2, height); dispi(3, 32);
     dispi(4, 0x41); /* enabled, linear frame buffer */
     screen = (volatile u32 *)(__UINTPTR_TYPE__)base;
+    redraw = 1;
     py_before_crash = text_mode; /* crash messages must be readable */
     mouse_bounds(width, height, 1, 1);
     k_gui_clear(0, file, line);
@@ -85,10 +90,27 @@ void k_gui_start(i64 w, i64 h, const char *file, int line) {
 void k_gui_stop(const char *file, int line) { (void)file; (void)line; text_mode(); }
 void k_gui_show(const char *file, int line) {
     need(file, line);
-    u32 words = width * height;
-    const u32 *from = back;
-    volatile u32 *to = screen;
-    __asm__ volatile("rep movsl" : "+S"(from), "+D"(to), "+c"(words) : : "memory");
+    /* Hold the frame rate down, sleeping rather than spinning until the next frame is due. */
+    while (hw_us() < next_frame) py_wait();
+    u64 now = hw_us();
+    next_frame = (now - next_frame < frame_us ? next_frame : now) + frame_us;
+    for (int y = 0; y < height; y++) {
+        u32 *row = back + y * width, *seen = front + y * width;
+        int x = 0;
+        while (!redraw && x < width && row[x] == seen[x]) x++;
+        if (x == width) continue;
+        u32 words = width - x;
+        const u32 *from = row + x;
+        volatile u32 *to = screen + y * width + x;
+        for (int i = x; i < width; i++) seen[i] = row[i];
+        __asm__ volatile("rep movsl" : "+S"(from), "+D"(to), "+c"(words) : : "memory");
+    }
+    redraw = 0;
+}
+void k_gui_fps(i64 limit, const char *file, int line) {
+    if (limit < 0 || limit > 1000) py_fail("ValueError", "fps must be 0 (no limit) to 1000", file, line);
+    frame_us = limit ? 1000000 / limit : 0;
+    next_frame = 0;
 }
 static void dot(i64 x, i64 y, u32 c) { if (x >= 0 && y >= 0 && x < width && y < height) back[y * width + x] = c; }
 void k_gui_pixel(i64 x, i64 y, i64 color, const char *file, int line) { need(file, line); dot(x, y, (u32)color); }

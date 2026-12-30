@@ -17,7 +17,7 @@ static u32 txat, rxat;
 static u8 mac[6], gw_mac[6];
 static int have_gw;
 
-static void wait_step(void) { if (py_idle) py_idle(); }
+static void wait_step(void) { py_wait(); }
 static void put16(u8 *p, u32 v) { p[0] = v >> 8; p[1] = v; }
 static void put32(u8 *p, u32 v) { put16(p, v >> 16); put16(p + 2, v); }
 static u32 get16(const u8 *p) { return p[0] << 8 | p[1]; }

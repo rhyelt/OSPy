@@ -1,7 +1,7 @@
 /* kernel.sound: PC speaker beeps, and WAV playback on an AC'97 sound card. */
 #include "x86_io.h"
 
-static void pause_us(u64 us) { for (u64 end = hw_us() + us; hw_us() < end;) if (py_idle) py_idle(); }
+static void pause_us(u64 us) { for (u64 end = hw_us() + us; hw_us() < end;) py_wait(); }
 
 void k_sound_beep(i64 freq, i64 ms, const char *file, int line) {
     if (freq < 20 || freq > 20000 || ms < 0 || ms > 3600000)

@@ -14,12 +14,31 @@ header_end:
 py_stack: .skip 1048576
 stack_top:
 
+.section .rodata
+.align 8
+gdt:
+    .quad 0
+    .quad 0x00CF9A000000FFFF
+    .quad 0x00CF92000000FFFF
+gdt_ptr:
+    .short gdt_ptr - gdt - 1
+    .long gdt
+
 .section .text
 .global _start
 _start:
     cli
     cld
     movl $stack_top, %esp
+    /* GRUB's descriptor table may be gone; interrupts need one of our own. */
+    lgdt gdt_ptr
+    ljmp $8, $1f
+1:  movw $16, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    movw %ax, %ss
     movl %cr0, %eax
     andl $0xFFFFFFFB, %eax
     orl $2, %eax

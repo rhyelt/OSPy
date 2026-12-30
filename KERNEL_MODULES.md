@@ -6,6 +6,8 @@ or `from kernel import screen`.
 ## kernel.time
 `now()`, `time()`, `sleep(seconds)`, `sleep_ms(ms)`
 
+On x86 the CPU halts while sleeping or waiting for a key.
+
 ## kernel.cpu
 `arch("x86-64" | "x86" | "aarch64" | "riscv64")`, once in the whole OS. `x86` is 32-bit.
 
@@ -44,7 +46,10 @@ Pixel graphics. Colors are numbers such as `0xFF0000`. Drawing appears when you 
 
 `start(width=800, height=600)`, `stop()`, `show()`, `clear(color=0)`, `pixel(x, y, color)`,
 `rect(x, y, width, height, color)`, `line(x0, y0, x1, y1, color)`, `circle(x, y, radius, color)`,
-`text(x, y, text, color=0xFFFFFF)`, `width()`, `height()`
+`text(x, y, text, color=0xFFFFFF)`, `width()`, `height()`, `fps(limit)`
+
+`show()` waits so that at most 60 frames a second are drawn (`fps(30)` to change, `fps(0)` for no limit)
+and writes only what changed. The CPU sleeps while waiting.
 
 `print()` is not visible while graphics are on; use `gui.text()`.
 

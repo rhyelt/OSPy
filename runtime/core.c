@@ -32,6 +32,12 @@ __attribute__((weak)) void con_write(const char *s, i64 n) { for (i64 i = 0; i <
 void con_puts(const char *s) { while (*s) hw_putc(*s++); }
 
 void (*py_idle)(void);
+/* Machines without a wake-up timer just keep polling. */
+__attribute__((weak)) void hw_idle(void) {}
+void py_wait(void) {
+    if (py_idle) py_idle();
+    else hw_idle();
+}
 void (*py_before_crash)(void);
 ExcState py_state;
 

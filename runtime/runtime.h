@@ -52,6 +52,8 @@ void py_need(_Bool set, const char *name, const char *file, int line);
 void py_enter(const char *file, int line);
 void py_leave(void);
 extern void (*py_idle)(void); /* set by kernel.tasks so that waiting runs other tasks */
+void hw_idle(void); /* halt until the next timer tick */
+void py_wait(void); /* one step of any wait: run another task, or idle the CPU */
 
 /* ----- console ----- */
 void con_write(const char *s, i64 n);
@@ -193,6 +195,7 @@ _Bool k_mouse_left(const char *file, int line);
 _Bool k_mouse_right(const char *file, int line);
 _Bool k_mouse_middle(const char *file, int line);
 void mouse_bounds(int width, int height, int cell_x, int cell_y);
+void k_gui_fps(i64 limit, const char *file, int line);
 void k_gui_start(i64 width, i64 height, const char *file, int line);
 void k_gui_stop(const char *file, int line);
 void k_gui_clear(i64 color, const char *file, int line);

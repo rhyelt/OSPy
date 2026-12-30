@@ -18,7 +18,7 @@ i64 k_time_time(const char *file, int line) { (void)file; (void)line; return hw_
 
 static void wait_us(u64 us) {
     for (u64 end = hw_us() + us; hw_us() < end;)
-        if (py_idle) py_idle();
+        py_wait();
 }
 void k_time_sleep(double seconds, const char *file, int line) {
     if (!(seconds >= 0 && seconds < 1e9)) py_fail("ValueError", "sleep length must be non-negative", file, line);
