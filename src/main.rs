@@ -1,0 +1,43 @@
+mod build;
+mod compile;
+mod error;
+mod project;
+mod types;
+
+use std::path::Path;
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut bits = Vec::new();
+    args.retain(|a| match a.as_str() {
+        "--64bit" => {
+            bits.push(64);
+            false
+        }
+        "--32bit" => {
+            bits.push(32);
+            false
+        }
+        _ => true,
+    });
+    let usage = "usage: ospy build ./folder/ [--64bit | --32bit]";
+    let [command, folder] = args.as_slice() else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    if command != "build" || bits.len() > 1 || folder.starts_with('-') {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    }
+    match build::build(Path::new(folder), bits.first().copied()) {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{}", e.render());
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,2443 @@
+//! Type-checks the Python subset and turns each module into C.
+
+use crate::error::{line_of, Error, Result};
+use crate::project::{Module, Project};
+use crate::types::*;
+use rustpython_parser::ast::{self, Expr, Ranged, Stmt};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+const BUILTIN_ERRORS: &[(&str, &str)] = &[
+    ("Exception", ""),
+    ("ArithmeticError", "Exception"),
+    ("ZeroDivisionError", "ArithmeticError"),
+    ("OverflowError", "ArithmeticError"),
+    ("LookupError", "Exception"),
+    ("IndexError", "LookupError"),
+    ("KeyError", "LookupError"),
+    ("ValueError", "Exception"),
+    ("TypeError", "Exception"),
+    ("NameError", "Exception"),
+    ("AttributeError", "Exception"),
+    ("MemoryError", "Exception"),
+    ("RuntimeError", "Exception"),
+    ("RecursionError", "RuntimeError"),
+    ("OSError", "Exception"),
+    ("FileNotFoundError", "OSError"),
+    ("IsADirectoryError", "OSError"),
+    ("ConnectionError", "OSError"),
+    ("TimeoutError", "OSError"),
+    ("HTTPError", "OSError"),
+];
+
+#[derive(Clone)]
+struct Func {
+    params: Vec<(String, Ty)>,
+    ret: Ty,
+}
+
+struct Class {
+    module: usize,
+    name: String,
+    /// In the order they were first seen.
+    fields: Vec<(String, Ty)>,
+}
+
+/// What a top-level name in a module refers to.
+#[derive(Clone)]
+enum Sym {
+    Func(String),
+    Class(usize),
+    Global(usize, String),
+    Module(String),
+}
+
+pub struct Output {
+    pub header: String,
+    /// One C file per Python module, in the order of `Project::modules`.
+    pub modules: Vec<String>,
+    /// Type descriptions used for printing and comparing.
+    pub types: String,
+    pub uses: BTreeSet<&'static str>,
+}
+
+struct Compiler<'a> {
+    p: &'a Project,
+    t: Types,
+    /// Keyed by C name: f0_name, or f0_Class_method.
+    funcs: BTreeMap<String, Func>,
+    classes: Vec<Class>,
+    globals: BTreeMap<(usize, String), Ty>,
+    /// Exception classes, child name to parent name.
+    errors: BTreeMap<String, String>,
+    names: Vec<HashMap<String, Sym>>,
+    strict: bool,
+    uses: BTreeSet<&'static str>,
+    strings: Vec<String>,
+    descs: BTreeMap<String, String>,
+    thunks: Vec<String>,
+}
+
+struct Try {
+    handler: bool,
+    finally: Vec<Stmt>,
+    /// Files a `with` block has to close on the way out.
+    close: Vec<String>,
+    loops: usize,
+}
+
+/// State while emitting one function body (or a module's top level).
+struct Body {
+    m: usize,
+    /// C name of the function; None at module level.
+    func: Option<String>,
+    out: String,
+    local_names: HashSet<String>,
+    locals: BTreeMap<String, Ty>,
+    params: HashSet<String>,
+    comps: Vec<(String, Val)>,
+    tries: Vec<Try>,
+    has_try: bool,
+    handling: Vec<String>,
+    tmp: usize,
+    loops: usize,
+}
+
+#[derive(Clone)]
+struct Val {
+    c: String,
+    ty: Ty,
+}
+
+fn val(c: impl Into<String>, ty: Ty) -> Val {
+    Val { c: c.into(), ty }
+}
+
+fn c_string(s: &str) -> String {
+    let mut o = String::from("\"");
+    for b in s.bytes() {
+        match b {
+            b'"' => o.push_str("\\\""),
+            b'\\' => o.push_str("\\\\"),
+            b'?' => o.push_str("\\?"),
+            32..=126 => o.push(b as char),
+            _ => o.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn literal_str(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Constant(c) => match &c.value {
+            ast::Constant::Str(s) => Some(s),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn dotted(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Name(n) => Some(n.id.to_string()),
+        Expr::Attribute(a) => Some(format!("{}.{}", dotted(&a.value)?, a.attr)),
+        _ => None,
+    }
+}
+
+/// C name of a method. The class name's length keeps every pair distinct.
+fn method(m: usize, class: &str, name: &str) -> String {
+    format!("m{m}_{}{class}_{name}", class.len())
+}
+
+fn offset(node: &impl Ranged) -> usize {
+    u32::from(node.range().start()) as usize
+}
+
+/// Calls `f` on every statement, including nested blocks (but not nested functions).
+fn walk(body: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
+    for s in body {
+        f(s);
+        match s {
+            Stmt::If(i) => {
+                walk(&i.body, f);
+                walk(&i.orelse, f);
+            }
+            Stmt::While(w) => walk(&w.body, f),
+            Stmt::For(x) => walk(&x.body, f),
+            Stmt::With(w) => walk(&w.body, f),
+            Stmt::Try(t) => {
+                walk(&t.body, f);
+                for h in &t.handlers {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    walk(&h.body, f);
+                }
+                walk(&t.orelse, f);
+                walk(&t.finalbody, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn target_names(e: &Expr, out: &mut HashSet<String>) {
+    match e {
+        Expr::Name(n) => {
+            out.insert(n.id.to_string());
+        }
+        Expr::Tuple(t) => t.elts.iter().for_each(|e| target_names(e, out)),
+        _ => {}
+    }
+}
+
+/// Names that are local to a function, by Python's rules.
+fn local_names(body: &[Stmt]) -> HashSet<String> {
+    let mut locals = HashSet::new();
+    let mut global = HashSet::new();
+    walk(body, &mut |s| match s {
+        Stmt::Assign(a) => a.targets.iter().for_each(|t| target_names(t, &mut locals)),
+        Stmt::AnnAssign(a) => target_names(&a.target, &mut locals),
+        Stmt::AugAssign(a) => target_names(&a.target, &mut locals),
+        Stmt::For(f) => target_names(&f.target, &mut locals),
+        Stmt::With(w) => w.items.iter().filter_map(|i| i.optional_vars.as_ref()).for_each(|t| target_names(t, &mut locals)),
+        Stmt::Try(t) => {
+            for h in &t.handlers {
+                let ast::ExceptHandler::ExceptHandler(h) = h;
+                if let Some(n) = &h.name {
+                    locals.insert(n.to_string());
+                }
+            }
+        }
+        Stmt::Global(g) => global.extend(g.names.iter().map(|n| n.to_string())),
+        _ => {}
+    });
+    locals.retain(|n| !global.contains(n));
+    locals
+}
+
+impl<'a> Compiler<'a> {
+    fn m(&self, i: usize) -> &'a Module {
+        &self.p.modules[i]
+    }
+
+    fn module_index(&self, name: &str) -> Option<usize> {
+        self.p.modules.iter().position(|m| m.name == name)
+    }
+
+    fn err(&self, m: usize, node: &impl Ranged, kind: &'static str, msg: impl Into<String>) -> Box<Error> {
+        self.m(m).err(node, kind, msg)
+    }
+
+    fn place(&self, m: usize, node: &impl Ranged) -> String {
+        let module = self.m(m);
+        format!("{}, {}", c_string(&module.file), line_of(&module.src, offset(node)))
+    }
+
+    fn key(&self, m: usize, node: &impl Ranged, tag: &str) -> String {
+        format!("{m}:{}:{}:{tag}", offset(node), u32::from(node.range().end()))
+    }
+
+    // ----- declarations -----
+
+    fn annotation(&mut self, m: usize, e: &Expr) -> Result<Ty> {
+        let bad = || "type hints may be int, float, bool, str, None, list[..], dict[..] or a class".to_string();
+        match e {
+            Expr::Constant(c) if c.value == ast::Constant::None => Ok(NONE),
+            Expr::Constant(c) => match &c.value {
+                ast::Constant::Str(s) => self.named_type(m, s).ok_or_else(|| self.err(m, e, "TypeError", bad())),
+                _ => Err(self.err(m, e, "TypeError", bad())),
+            },
+            Expr::Name(_) | Expr::Attribute(_) => {
+                dotted(e).and_then(|n| self.named_type(m, &n)).ok_or_else(|| self.err(m, e, "TypeError", bad()))
+            }
+            Expr::Subscript(s) => match dotted(&s.value).as_deref() {
+                Some("list") => {
+                    let elem = self.annotation(m, &s.slice)?;
+                    let key = self.key(m, e, "hint");
+                    Ok(self.t.keyed(key, K::List(elem)))
+                }
+                Some("dict") => match &*s.slice {
+                    Expr::Tuple(t) if t.elts.len() == 2 => {
+                        let k = self.annotation(m, &t.elts[0])?;
+                        let v = self.annotation(m, &t.elts[1])?;
+                        let key = self.key(m, e, "hint");
+                        Ok(self.t.keyed(key, K::Dict(k, v)))
+                    }
+                    _ => Err(self.err(m, e, "TypeError", "write dict[key_type, value_type]")),
+                },
+                _ => Err(self.err(m, e, "TypeError", bad())),
+            },
+            _ => Err(self.err(m, e, "TypeError", bad())),
+        }
+    }
+
+    fn named_type(&mut self, m: usize, name: &str) -> Option<Ty> {
+        Some(match name {
+            "int" => INT,
+            "float" => FLOAT,
+            "bool" => BOOL,
+            "str" => STR,
+            _ => {
+                let c = match self.names[m].get(name) {
+                    Some(Sym::Class(c)) => *c,
+                    _ => {
+                        let (module, class) = name.rsplit_once('.')?;
+                        let t = self.module_index(module)?;
+                        self.classes.iter().position(|c| c.module == t && c.name == class)?
+                    }
+                };
+                self.class_type(c)
+            }
+        })
+    }
+
+    fn class_type(&mut self, c: usize) -> Ty {
+        self.t.keyed(format!("class{c}"), K::Class(c))
+    }
+
+    fn signature(&mut self, m: usize, cname: &str, f: &ast::StmtFunctionDef, class: Option<usize>) -> Result<()> {
+        if !f.decorator_list.is_empty() {
+            return Err(self.err(m, f, "SyntaxError", "decorators are not supported yet"));
+        }
+        let a = &f.args;
+        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.vararg.is_some() || a.kwarg.is_some() {
+            return Err(self.err(m, f, "SyntaxError", "only plain parameters are supported yet"));
+        }
+        let mut params = Vec::new();
+        for (i, p) in a.args.iter().enumerate() {
+            if p.default.is_some() {
+                return Err(self.err(m, f, "SyntaxError", "default parameter values are not supported yet"));
+            }
+            let ty = match (&p.def.annotation, class) {
+                (_, Some(c)) if i == 0 => self.class_type(c),
+                (Some(hint), _) => self.annotation(m, hint)?,
+                (None, _) => self.t.var(format!("{cname}.{}", p.def.arg)),
+            };
+            params.push((p.def.arg.to_string(), ty));
+        }
+        if class.is_some() && params.is_empty() {
+            return Err(self.err(m, f, "TypeError", "a method needs a `self` parameter"));
+        }
+        let ret = match &f.returns {
+            Some(r) => self.annotation(m, r)?,
+            None => self.t.var(format!("{cname}.return")),
+        };
+        if self.funcs.insert(cname.to_string(), Func { params, ret }).is_some() {
+            return Err(self.err(m, f, "SyntaxError", format!("`{}` is defined twice", f.name)));
+        }
+        Ok(())
+    }
+
+    fn declare(&mut self) -> Result<()> {
+        for (name, parent) in BUILTIN_ERRORS {
+            self.errors.insert(name.to_string(), parent.to_string());
+        }
+        // Classes and functions first, so hints and imports can refer to them.
+        for (m, module) in self.p.modules.iter().enumerate() {
+            let mut table = HashMap::new();
+            for stmt in &module.body {
+                match stmt {
+                    Stmt::FunctionDef(f) => {
+                        table.insert(f.name.to_string(), Sym::Func(format!("f{m}_{}", f.name)));
+                    }
+                    Stmt::ClassDef(c) => {
+                        if !c.decorator_list.is_empty() || !c.keywords.is_empty() || c.bases.len() > 1 {
+                            return Err(module.err(stmt, "SyntaxError", "this kind of class is not supported yet"));
+                        }
+                        let name = c.name.to_string();
+                        match c.bases.first().map(|b| dotted(b).unwrap_or_default()) {
+                            Some(base) if base != "object" => {
+                                if !self.errors.contains_key(&base) {
+                                    return Err(module.err(stmt, "SyntaxError", "inheritance is supported only for exception classes"));
+                                }
+                                let empty = c.body.iter().all(|s| matches!(s, Stmt::Pass(_)) || matches!(s, Stmt::Expr(e) if literal_str(&e.value).is_some()));
+                                if !empty {
+                                    return Err(module.err(stmt, "SyntaxError", "an exception class may only contain `pass`"));
+                                }
+                                self.errors.insert(name, base);
+                            }
+                            _ => {
+                                let id = self.classes.len();
+                                self.classes.push(Class { module: m, name: name.clone(), fields: Vec::new() });
+                                self.t.class_names.push(name.clone());
+                                table.insert(name, Sym::Class(id));
+                            }
+                        }
+                    }
+                    Stmt::Import(i) => {
+                        for a in &i.names {
+                            let full = a.name.to_string();
+                            match &a.asname {
+                                Some(alias) => table.insert(alias.to_string(), Sym::Module(full)),
+                                None => {
+                                    let first = full.split('.').next().unwrap().to_string();
+                                    table.insert(first.clone(), Sym::Module(first))
+                                }
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.names.push(table);
+        }
+        for (m, module) in self.p.modules.iter().enumerate() {
+            for stmt in &module.body {
+                let Stmt::ImportFrom(i) = stmt else { continue };
+                let base = i.module.as_ref().map(|x| x.to_string()).unwrap_or_default();
+                for a in &i.names {
+                    let name = a.name.to_string();
+                    let alias = a.asname.as_ref().map_or(name.clone(), |x| x.to_string());
+                    let full = format!("{base}.{name}");
+                    let sym = if base == "kernel" || self.module_index(&full).is_some() {
+                        Sym::Module(full)
+                    } else if let Some(t) = self.module_index(&base) {
+                        let mut defined = HashSet::new();
+                        walk(&self.p.modules[t].body, &mut |s| match s {
+                            Stmt::Assign(a) => a.targets.iter().for_each(|x| target_names(x, &mut defined)),
+                            Stmt::AnnAssign(a) => target_names(&a.target, &mut defined),
+                            _ => {}
+                        });
+                        match self.names[t].get(&name) {
+                            Some(s @ (Sym::Func(_) | Sym::Class(_))) => s.clone(),
+                            _ if defined.contains(&name) => Sym::Global(t, name.clone()),
+                            _ if self.errors.contains_key(&name) => continue,
+                            _ => return Err(module.err(stmt, "ImportError", format!("cannot import name `{name}` from `{base}`"))),
+                        }
+                    } else {
+                        Sym::Module(full)
+                    };
+                    self.names[m].insert(alias, sym);
+                }
+            }
+        }
+        for (m, module) in self.p.modules.iter().enumerate() {
+            for stmt in &module.body {
+                match stmt {
+                    Stmt::FunctionDef(f) => self.signature(m, &format!("f{m}_{}", f.name), f, None)?,
+                    Stmt::ClassDef(c) => {
+                        let Some(Sym::Class(id)) = self.names[m].get(c.name.as_str()).cloned() else { continue };
+                        for s in &c.body {
+                            match s {
+                                Stmt::FunctionDef(f) => self.signature(m, &method(m, c.name.as_str(), f.name.as_str()), f, Some(id))?,
+                                Stmt::AnnAssign(a) if a.value.is_none() => {
+                                    let ty = self.annotation(m, &a.annotation)?;
+                                    let name = dotted(&a.target).unwrap_or_default();
+                                    self.classes[id].fields.push((name, ty));
+                                }
+                                Stmt::Pass(_) => {}
+                                Stmt::Expr(e) if literal_str(&e.value).is_some() => {}
+                                _ => return Err(module.err(s, "SyntaxError", "a class may contain only methods and `name: type` fields")),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ----- one whole pass over the program -----
+
+    fn pass(&mut self) -> Result<Output> {
+        self.strings.clear();
+        self.descs.clear();
+        self.thunks.clear();
+        let mut modules = Vec::new();
+        for m in 0..self.p.modules.len() {
+            let strings_before = self.strings.len();
+            let thunks_before = self.thunks.len();
+            let module = self.m(m);
+            let mut code = String::new();
+            let mut top = Body::new(m, None);
+            top.has_try = true;
+            for stmt in &module.body {
+                match stmt {
+                    Stmt::FunctionDef(f) => code.push_str(&self.function(m, format!("f{m}_{}", f.name), f)?),
+                    Stmt::ClassDef(c) => {
+                        for s in &c.body {
+                            if let Stmt::FunctionDef(f) = s {
+                                code.push_str(&self.function(m, method(m, c.name.as_str(), f.name.as_str()), f)?);
+                            }
+                        }
+                    }
+                    _ => self.stmt(&mut top, stmt)?,
+                }
+            }
+            code.push_str(&format!(
+                "static _Bool done{m};\nvoid init{m}(void) {{\n    if (done{m}) return;\n    done{m} = 1;\n{}}}\n",
+                top.out
+            ));
+            for (key, ty) in &self.globals {
+                if key.0 == m {
+                    code = format!("{} g{m}_{};\n_Bool s{m}_{};\n{code}", self.t.c(*ty), key.1, key.1);
+                }
+            }
+            let lits: String = self.strings[strings_before..].join("");
+            let thunks: String = self.thunks[thunks_before..].join("");
+            modules.push(format!("#include \"gen.h\"\n{lits}{thunks}{code}"));
+        }
+
+        let mut header = String::from("#pragma once\n#include \"runtime.h\"\n");
+        for c in 0..self.classes.len() {
+            header.push_str(&format!("struct C{c};\n"));
+        }
+        for (c, class) in self.classes.iter().enumerate() {
+            header.push_str(&format!("struct C{c} {{ char unused;"));
+            for (name, ty) in &class.fields {
+                header.push_str(&format!(" {} a_{name};", self.t.c(*ty)));
+            }
+            header.push_str(" };\n");
+        }
+        for (name, f) in &self.funcs {
+            header.push_str(&format!("{} {name}({});\n", self.t.c(f.ret), self.params(f)));
+        }
+        for ((m, name), ty) in &self.globals {
+            header.push_str(&format!("extern {} g{m}_{name};\nextern _Bool s{m}_{name};\n", self.t.c(*ty)));
+        }
+        for m in 0..self.p.modules.len() {
+            header.push_str(&format!("void init{m}(void);\n"));
+        }
+        let mut types = String::from("#include \"gen.h\"\n");
+        for (name, body) in &self.descs {
+            header.push_str(&format!("extern const Desc {name};\n"));
+            types.push_str(body);
+        }
+        Ok(Output { header, modules, types, uses: self.uses.clone() })
+    }
+
+    fn params(&self, f: &Func) -> String {
+        if f.params.is_empty() {
+            "void".into()
+        } else {
+            f.params.iter().map(|(n, t)| format!("{} v_{n}", self.t.c(*t))).collect::<Vec<_>>().join(", ")
+        }
+    }
+
+    /// The runtime description of a type, used to print and compare values.
+    fn desc(&mut self, ty: Ty) -> String {
+        let (kind, a, b, name, to_str) = match self.t.kind(ty) {
+            K::Float => ("D_FLOAT", None, None, None, None),
+            K::Bool => ("D_BOOL", None, None, None, None),
+            K::Str => ("D_STR", None, None, None, None),
+            K::None => ("D_NONE", None, None, None, None),
+            K::List(e) => ("D_LIST", Some(self.desc(e)), None, None, None),
+            K::Dict(k, v) => ("D_DICT", Some(self.desc(k)), Some(self.desc(v)), None, None),
+            K::Class(c) => {
+                let class = &self.classes[c];
+                let method = method(class.module, &class.name, "__str__");
+                let name = class.name.clone();
+                ("D_OBJ", None, None, Some(name), self.funcs.contains_key(&method).then_some(method))
+            }
+            _ => ("D_INT", None, None, None, None),
+        };
+        let id = match self.t.kind(ty) {
+            K::Class(c) => format!("d_c{c}"),
+            _ => format!("d_{}{}{}", &kind[2..], a.as_deref().unwrap_or(""), b.as_deref().unwrap_or("")),
+        };
+        if !self.descs.contains_key(&id) {
+            let r = |x: &Option<String>| x.as_ref().map_or("0".into(), |v| format!("&{v}"));
+            let cast = to_str.map_or("0".into(), |f| format!("(const Str *(*)(void *)){f}"));
+            let name = name.map_or("0".into(), |n| c_string(&n));
+            let body = format!("const Desc {id} = {{{kind}, {}, {}, {name}, {cast}}};\n", r(&a), r(&b));
+            self.descs.insert(id.clone(), body);
+        }
+        id
+    }
+
+    fn function(&mut self, m: usize, cname: String, f: &ast::StmtFunctionDef) -> Result<String> {
+        let sig = self.funcs[&cname].clone();
+        let mut b = Body::new(m, Some(cname.clone()));
+        b.local_names = local_names(&f.body);
+        for (p, ty) in &sig.params {
+            b.local_names.insert(p.clone());
+            b.locals.insert(p.clone(), *ty);
+            b.params.insert(p.clone());
+        }
+        walk(&f.body, &mut |s| b.has_try |= matches!(s, Stmt::Try(_) | Stmt::With(_)));
+        self.stmts(&mut b, &f.body)?;
+        let mut gives_value = false;
+        walk(&f.body, &mut |s| gives_value |= matches!(s, Stmt::Return(r) if r.value.is_some()));
+        if !gives_value && !self.t.unify(sig.ret, NONE) {
+            return Err(self.err(m, f, "TypeError", format!("`{}` never returns a value but its hint says it does", f.name)));
+        }
+        let place = self.place(m, f);
+        // Locals changed inside `try` must survive the jump to `except`.
+        let keep = if b.has_try { "volatile " } else { "" };
+        let mut decls = String::new();
+        for (v, ty) in &b.locals {
+            if !b.params.contains(v) {
+                decls.push_str(&format!("    {} {keep}v_{v} = 0;\n", self.t.c(*ty)));
+            }
+            decls.push_str(&format!("    _Bool {keep}s_{v} = {};\n", b.params.contains(v) as u8));
+        }
+        let end = match self.t.kind(sig.ret) {
+            K::None | K::Var => "    py_leave();\n    return 0;\n".to_string(),
+            _ => format!("    py_fail(\"TypeError\", \"function ended without returning a value\", {place});\n"),
+        };
+        Ok(format!(
+            "{} {cname}({}) {{\n    py_enter({place});\n{decls}{}{end}}}\n",
+            self.t.c(sig.ret),
+            self.params(&sig),
+            b.out
+        ))
+    }
+
+    // ----- type helpers -----
+
+    fn unify(&mut self, m: usize, node: &impl Ranged, want: Ty, got: Ty) -> Result<()> {
+        if self.t.unify(want, got) {
+            Ok(())
+        } else {
+            Err(self.err(m, node, "TypeError", format!("expected {}, got {}", self.t.name(want), self.t.name(got))))
+        }
+    }
+
+    /// Makes a value fit a slot of type `want`, turning int into float if needed.
+    fn coerce(&mut self, b: &mut Body, node: &impl Ranged, v: Val, want: Ty) -> Result<Val> {
+        if self.t.kind(want) == K::Float && matches!(self.t.kind(v.ty), K::Int | K::Bool) {
+            return Ok(val(format!("(double)({})", v.c), FLOAT));
+        }
+        self.unify(b.m, node, want, v.ty)?;
+        Ok(val(v.c, want))
+    }
+
+    /// The kind of a value that an operation depends on. Not knowing it yet is
+    /// fine on the early passes and an error on the last one.
+    fn kind(&mut self, b: &Body, node: &impl Ranged, ty: Ty) -> Result<K> {
+        let k = self.t.kind(ty);
+        if k == K::Var && self.strict {
+            return Err(self.err(b.m, node, "TypeError", "cannot work out the type here; add a type hint"));
+        }
+        Ok(k)
+    }
+
+    fn later(&mut self, b: &Body, node: &impl Ranged) -> Val {
+        let key = self.key(b.m, node, "later");
+        let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+        val("0", self.t.var(key))
+    }
+
+    fn slot(&self, v: &Val) -> String {
+        match self.t.kind(v.ty) {
+            K::Float => format!("py_f2s({})", v.c),
+            _ => format!("(u64)({})", v.c),
+        }
+    }
+
+    fn unslot(&self, raw: &str, ty: Ty) -> String {
+        match self.t.kind(ty) {
+            K::Float => format!("py_s2f({raw})"),
+            _ => format!("({})({raw})", self.t.c(ty)),
+        }
+    }
+
+    fn value(&mut self, b: &mut Body, ty: Ty, c: String) -> Val {
+        let t = b.temp();
+        b.line(format!("{} {t} = {c};", self.t.c(ty)));
+        val(t, ty)
+    }
+
+    fn truth(&self, v: &Val) -> String {
+        match self.t.kind(v.ty) {
+            K::Str | K::List(_) => format!("(({})->len != 0)", v.c),
+            K::Dict(..) => format!("(({})->keys.len != 0)", v.c),
+            K::None => "0".into(),
+            K::File | K::Class(_) => "1".into(),
+            _ => format!("(({}) != 0)", v.c),
+        }
+    }
+
+    fn condition(&mut self, b: &mut Body, e: &Expr) -> Result<String> {
+        let v = self.expr(b, e)?;
+        Ok(self.truth(&v))
+    }
+
+    fn string(&mut self, b: &Body, node: &impl Ranged, s: &str) -> Result<Val> {
+        if !s.is_ascii() {
+            return Err(self.err(b.m, node, "ValueError", "only ASCII text can be shown on the screen yet"));
+        }
+        let name = format!("lit{}", self.strings.len());
+        self.strings.push(format!("static const Str {name} = {{{}, {}}};\n", s.len(), c_string(s)));
+        Ok(val(format!("&{name}"), STR))
+    }
+
+    fn to_str(&mut self, b: &mut Body, node: &impl Ranged, v: Val) -> Result<Val> {
+        let place = self.place(b.m, node);
+        match self.kind(b, node, v.ty)? {
+            K::Str | K::Var => Ok(val(v.c, STR)),
+            K::File => Err(self.err(b.m, node, "TypeError", "cannot turn a file into text")),
+            _ => {
+                let d = self.desc(v.ty);
+                let slot = self.slot(&v);
+                Ok(self.value(b, STR, format!("py_repr({slot}, &{d}, {place})")))
+            }
+        }
+    }
+
+    // ----- statements -----
+
+    fn stmts(&mut self, b: &mut Body, list: &[Stmt]) -> Result<()> {
+        for s in list {
+            self.stmt(b, s)?;
+        }
+        Ok(())
+    }
+
+    /// Before `return`, `break` or `continue`: leave the `try` blocks being exited.
+    fn leave_tries(&mut self, b: &mut Body, min_loops: usize) -> Result<()> {
+        let mut inner = Vec::new();
+        while b.tries.last().map_or(false, |t| t.loops >= min_loops) {
+            let t = b.tries.pop().unwrap();
+            if t.handler {
+                b.line("py_pop();".into());
+            }
+            for f in &t.close {
+                b.line(format!("py_close({f});"));
+            }
+            self.stmts(b, &t.finally)?;
+            inner.push(t);
+        }
+        b.tries.extend(inner.into_iter().rev());
+        Ok(())
+    }
+
+    fn stmt(&mut self, b: &mut Body, s: &Stmt) -> Result<()> {
+        let m = b.m;
+        match s {
+            Stmt::Pass(_) | Stmt::Global(_) => {}
+            Stmt::Expr(e) => {
+                if !matches!(*e.value, Expr::Constant(_)) {
+                    let v = self.expr(b, &e.value)?;
+                    b.line(format!("(void)({});", v.c));
+                }
+            }
+            Stmt::Assign(a) if matches!((&a.targets[..], &*a.value), ([Expr::Tuple(_)], Expr::Tuple(_))) => {
+                let (Expr::Tuple(to), Expr::Tuple(from)) = (&a.targets[0], &*a.value) else { unreachable!() };
+                if to.elts.len() != from.elts.len() {
+                    return Err(self.err(m, s, "ValueError", "both sides need the same number of values"));
+                }
+                // All values are read before any name changes.
+                let values = from.elts.iter().map(|e| self.expr(b, e)).collect::<Result<Vec<_>>>()?;
+                for (t, v) in to.elts.iter().zip(values) {
+                    self.assign(b, t, v)?;
+                }
+            }
+            Stmt::Assign(a) => {
+                let v = self.expr(b, &a.value)?;
+                for t in &a.targets {
+                    self.assign(b, t, v.clone())?;
+                }
+            }
+            Stmt::AnnAssign(a) => {
+                let ty = self.annotation(m, &a.annotation)?;
+                // The hint decides the type, even before the value is looked at.
+                self.declare_target(b, &a.target, ty)?;
+                if let Some(value) = &a.value {
+                    let v = self.expr(b, value)?;
+                    let v = self.coerce(b, &**value, v, ty)?;
+                    self.assign(b, &a.target, v)?;
+                }
+            }
+            Stmt::AugAssign(a) => self.aug_assign(b, a)?,
+            Stmt::Delete(d) => {
+                for t in &d.targets {
+                    let Expr::Subscript(x) = t else {
+                        return Err(self.err(m, s, "SyntaxError", "only `del container[key]` is supported"));
+                    };
+                    let c = self.expr(b, &x.value)?;
+                    let i = self.expr(b, &x.slice)?;
+                    let place = self.place(m, s);
+                    match self.kind(b, t, c.ty)? {
+                        K::List(_) => {
+                            self.unify(m, t, INT, i.ty)?;
+                            b.line(format!("py_pop_at({}, {}, {place});", c.c, i.c));
+                        }
+                        K::Dict(k, _) => {
+                            let i = self.coerce(b, t, i, k)?;
+                            let d = self.desc(k);
+                            let slot = self.slot(&i);
+                            b.line(format!("py_dict_pop({}, {slot}, &{d}, {place});", c.c));
+                        }
+                        K::Var => {}
+                        _ => return Err(self.err(m, t, "TypeError", "this does not support `del`")),
+                    }
+                }
+            }
+            Stmt::If(i) => {
+                let t = self.condition(b, &i.test)?;
+                b.line(format!("if ({t}) {{"));
+                self.stmts(b, &i.body)?;
+                b.line("} else {".into());
+                self.stmts(b, &i.orelse)?;
+                b.line("}".into());
+            }
+            Stmt::While(w) => {
+                if !w.orelse.is_empty() {
+                    return Err(self.err(m, s, "SyntaxError", "`else` on loops is not supported"));
+                }
+                b.line("for (;;) {".into());
+                let t = self.condition(b, &w.test)?;
+                b.line(format!("if (!{t}) break;"));
+                b.loops += 1;
+                self.stmts(b, &w.body)?;
+                b.loops -= 1;
+                b.line("}".into());
+            }
+            Stmt::For(f) => {
+                if !f.orelse.is_empty() {
+                    return Err(self.err(m, s, "SyntaxError", "`else` on loops is not supported"));
+                }
+                let items = self.open_loop(b, &f.iter)?;
+                self.assign_loop(b, &f.target, items)?;
+                b.loops += 1;
+                self.stmts(b, &f.body)?;
+                b.loops -= 1;
+                b.line("}".into());
+            }
+            Stmt::Break(_) | Stmt::Continue(_) => {
+                if b.loops == 0 {
+                    return Err(self.err(m, s, "SyntaxError", "`break` and `continue` belong inside a loop"));
+                }
+                let loops = b.loops;
+                self.leave_tries(b, loops)?;
+                b.line(if matches!(s, Stmt::Break(_)) { "break;" } else { "continue;" }.into());
+            }
+            Stmt::Return(r) => {
+                let Some(func) = b.func.clone() else {
+                    return Err(self.err(m, s, "SyntaxError", "`return` outside a function"));
+                };
+                let want = self.funcs[&func].ret;
+                let v = match &r.value {
+                    Some(e) => self.expr(b, e)?,
+                    None => val("0", NONE),
+                };
+                let v = self.coerce(b, s, v, want)?;
+                let kept = self.value(b, want, v.c);
+                self.leave_tries(b, 0)?;
+                b.line("py_leave();".into());
+                b.line(format!("return {};", kept.c));
+            }
+            Stmt::With(w) => {
+                let mut files = Vec::new();
+                for item in &w.items {
+                    let v = self.expr(b, &item.context_expr)?;
+                    self.unify(m, &item.context_expr, FILE, v.ty)?;
+                    if let Some(t) = &item.optional_vars {
+                        self.assign(b, t, v.clone())?;
+                    }
+                    files.push(v.c);
+                }
+                // Files are closed on every way out, so written data is never lost.
+                let n = b.tmp;
+                b.tmp += 1;
+                b.line(format!("{{ Handler w{n}; py_push(&w{n}); if (py_setjmp(w{n}.ctx) == 0) {{"));
+                b.tries.push(Try { handler: true, finally: Vec::new(), close: files.clone(), loops: b.loops });
+                self.stmts(b, &w.body)?;
+                b.tries.pop();
+                b.line("py_pop();".into());
+                for f in &files {
+                    b.line(format!("py_close({f});"));
+                }
+                b.line(format!("}} else {{ Exc ew{n} = py_state.exc;"));
+                for f in &files {
+                    b.line(format!("py_close({f});"));
+                }
+                b.line(format!("py_throw(ew{n}); }} }}"));
+            }
+            Stmt::Try(t) => self.try_stmt(b, s, t)?,
+            Stmt::Raise(r) => self.raise(b, s, r)?,
+            Stmt::Assert(a) => {
+                let t = self.condition(b, &a.test)?;
+                b.line(format!("if (!{t}) {{"));
+                let msg = match &a.msg {
+                    Some(e) => {
+                        let v = self.expr(b, e)?;
+                        self.to_str(b, &**e, v)?
+                    }
+                    None => self.string(b, s, "")?,
+                };
+                let place = self.place(m, s);
+                b.line(format!("py_raise(\"AssertionError\", {}, {place});", msg.c));
+                b.line("}".into());
+            }
+            Stmt::Import(i) => {
+                self.top_level_only(b, s)?;
+                for a in &i.names {
+                    self.run_import(b, a.name.as_str());
+                }
+            }
+            Stmt::ImportFrom(i) => {
+                self.top_level_only(b, s)?;
+                let base = i.module.as_ref().map(|x| x.to_string()).unwrap_or_default();
+                self.run_import(b, &base);
+                for a in &i.names {
+                    self.run_import(b, &format!("{base}.{}", a.name));
+                }
+            }
+            Stmt::ClassDef(c) if self.errors.contains_key(c.name.as_str()) => {}
+            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+                return Err(self.err(m, s, "SyntaxError", "functions and classes must be at the top level of a file"))
+            }
+            _ => return Err(self.err(m, s, "SyntaxError", "this statement is not supported yet")),
+        }
+        Ok(())
+    }
+
+    fn try_stmt(&mut self, b: &mut Body, s: &Stmt, t: &ast::StmtTry) -> Result<()> {
+        let n = b.tmp;
+        b.tmp += 1;
+        if !t.finalbody.is_empty() {
+            b.line(format!("{{ Handler hf{n}; py_push(&hf{n}); if (py_setjmp(hf{n}.ctx) == 0) {{"));
+            b.tries.push(Try { handler: true, finally: t.finalbody.clone(), close: Vec::new(), loops: b.loops });
+        }
+        if t.handlers.is_empty() {
+            self.stmts(b, &t.body)?;
+            self.stmts(b, &t.orelse)?;
+        } else {
+            b.line(format!("{{ Handler h{n}; py_push(&h{n}); if (py_setjmp(h{n}.ctx) == 0) {{"));
+            b.tries.push(Try { handler: true, finally: Vec::new(), close: Vec::new(), loops: b.loops });
+            self.stmts(b, &t.body)?;
+            b.tries.pop();
+            b.line("py_pop();".into());
+            self.stmts(b, &t.orelse)?;
+            b.line("} else {".into());
+            b.line(format!("Exc e{n} = py_state.exc;"));
+            b.handling.push(format!("e{n}"));
+            let mut closers = 0;
+            let mut catch_all = false;
+            for (hi, h) in t.handlers.iter().enumerate() {
+                let ast::ExceptHandler::ExceptHandler(h) = h;
+                let mut wanted = Vec::new();
+                match h.type_.as_deref() {
+                    None => catch_all = true,
+                    Some(Expr::Tuple(x)) => wanted.extend(x.elts.iter().map(|e| dotted(e).unwrap_or_default())),
+                    Some(e) => wanted.push(dotted(e).unwrap_or_default()),
+                }
+                let mut matches = BTreeSet::new();
+                for w in &wanted {
+                    let short = w.rsplit('.').next().unwrap_or("").to_string();
+                    if short == "Exception" || short == "BaseException" {
+                        catch_all = true;
+                        continue;
+                    }
+                    if !self.errors.contains_key(&short) && short != "AssertionError" {
+                        return Err(self.err(b.m, s, "NameError", format!("`{w}` is not an exception")));
+                    }
+                    // This class and everything that derives from it.
+                    for name in self.errors.keys().cloned().chain([short.clone()]) {
+                        let mut at = name.clone();
+                        while !at.is_empty() {
+                            if at == short {
+                                matches.insert(name.clone());
+                                break;
+                            }
+                            at = self.errors.get(&at).cloned().unwrap_or_default();
+                        }
+                    }
+                }
+                if catch_all {
+                    b.line("{".into());
+                } else {
+                    let list: Vec<String> = matches.iter().map(|x| c_string(x)).collect();
+                    b.line(format!("static const char *const c{n}_{hi}[] = {{{}, 0}};", list.join(", ")));
+                    b.line(format!("if (py_exc_in(c{n}_{hi})) {{"));
+                }
+                if let Some(name) = &h.name {
+                    let msg = self.value(b, STR, format!("e{n}.msg"));
+                    let target = Expr::Name(ast::ExprName { range: h.range, id: name.clone(), ctx: ast::ExprContext::Store });
+                    self.assign(b, &target, msg)?;
+                }
+                self.stmts(b, &h.body)?;
+                closers += 1;
+                if catch_all {
+                    b.line("}".into());
+                    break;
+                }
+                b.line("} else {".into());
+            }
+            if !catch_all {
+                b.line(format!("py_throw(e{n});"));
+                for _ in 0..closers {
+                    b.line("}".into());
+                }
+            } else {
+                for _ in 1..closers {
+                    b.line("}".into());
+                }
+            }
+            b.handling.pop();
+            b.line("} }".into());
+        }
+        if !t.finalbody.is_empty() {
+            b.tries.pop();
+            b.line("py_pop();".into());
+            self.stmts(b, &t.finalbody)?;
+            b.line("} else {".into());
+            b.line(format!("Exc ef{n} = py_state.exc;"));
+            self.stmts(b, &t.finalbody)?;
+            b.line(format!("py_throw(ef{n});"));
+            b.line("} }".into());
+        }
+        Ok(())
+    }
+
+    fn raise(&mut self, b: &mut Body, s: &Stmt, r: &ast::StmtRaise) -> Result<()> {
+        let place = self.place(b.m, s);
+        let Some(exc) = &r.exc else {
+            let Some(current) = b.handling.last().cloned() else {
+                return Err(self.err(b.m, s, "RuntimeError", "bare `raise` belongs inside `except`"));
+            };
+            b.line(format!("py_throw({current});"));
+            return Ok(());
+        };
+        let (name, args): (Option<String>, &[Expr]) = match &**exc {
+            Expr::Call(c) => (dotted(&c.func), &c.args),
+            other => (dotted(other), &[]),
+        };
+        let name = name.map(|n| n.rsplit('.').next().unwrap_or("").to_string()).unwrap_or_default();
+        if !(self.errors.contains_key(&name) || name == "AssertionError") || args.len() > 1 {
+            return Err(self.err(b.m, s, "TypeError", "write `raise SomeError(\"message\")`"));
+        }
+        let msg = match args.first() {
+            Some(e) => {
+                let v = self.expr(b, e)?;
+                self.to_str(b, e, v)?
+            }
+            None => self.string(b, s, "")?,
+        };
+        b.line(format!("py_raise({}, {}, {place});", c_string(&name), msg.c));
+        Ok(())
+    }
+
+    fn top_level_only(&self, b: &Body, s: &Stmt) -> Result<()> {
+        if b.func.is_some() {
+            return Err(self.err(b.m, s, "SyntaxError", "imports must be at the top level of a file"));
+        }
+        Ok(())
+    }
+
+    /// Runs the top-level code of an imported module (and its packages) once.
+    fn run_import(&mut self, b: &mut Body, full: &str) {
+        let parts: Vec<&str> = full.split('.').collect();
+        for n in 1..=parts.len() {
+            if let Some(t) = self.module_index(&parts[..n].join(".")) {
+                b.line(format!("init{t}();"));
+            }
+        }
+    }
+
+    /// Starts a C loop over `iter` and returns the value(s) of one item.
+    /// The caller writes the body and the closing brace.
+    fn open_loop(&mut self, b: &mut Body, iter: &Expr) -> Result<Vec<Val>> {
+        let m = b.m;
+        let place = self.place(m, iter);
+        let i = b.temp();
+        if let Expr::Call(c) = iter {
+            match dotted(&c.func).as_deref() {
+                Some("range") => {
+                    if c.args.is_empty() || c.args.len() > 3 || !c.keywords.is_empty() {
+                        return Err(self.err(m, iter, "TypeError", "range() takes 1 to 3 numbers"));
+                    }
+                    let mut args = Vec::new();
+                    for a in &c.args {
+                        let v = self.expr(b, a)?;
+                        self.unify(m, a, INT, v.ty)?;
+                        args.push(v.c);
+                    }
+                    let (start, stop) = if args.len() == 1 { ("0".to_string(), args[0].clone()) } else { (args[0].clone(), args[1].clone()) };
+                    let step = args.get(2).cloned().unwrap_or_else(|| "1".into());
+                    b.line(format!("if (!({step})) py_fail(\"ValueError\", \"range() step must not be zero\", {place});"));
+                    b.line(format!("for (i64 {i} = {start}; ({step}) > 0 ? {i} < {stop} : {i} > {stop}; {i} = py_add({i}, {step}, {place})) {{"));
+                    return Ok(vec![val(i, INT)]);
+                }
+                Some("enumerate") if c.args.len() == 1 => {
+                    let v = self.expr(b, &c.args[0])?;
+                    let items = self.over(b, &c.args[0], v, &i)?;
+                    return Ok(vec![val(i, INT), items]);
+                }
+                _ => {}
+            }
+            // for k, v in d.items():
+            if let Expr::Attribute(a) = &*c.func {
+                if a.attr.as_str() == "items" && c.args.is_empty() {
+                    let d = self.expr(b, &a.value)?;
+                    let (k, v) = match self.kind(b, iter, d.ty)? {
+                        K::Dict(k, v) => (k, v),
+                        K::Var => (self.later(b, &*a.value).ty, self.later(b, iter).ty),
+                        _ => return Err(self.err(m, iter, "AttributeError", "items() belongs to a dict")),
+                    };
+                    b.line(format!("for (i64 {i} = 0; {i} < ({})->keys.len; {i}++) {{", d.c));
+                    let key = self.unslot(&format!("({})->keys.items[{i}]", d.c), k);
+                    let key = self.value(b, k, key);
+                    let item = self.unslot(&format!("({})->vals.items[{i}]", d.c), v);
+                    let item = self.value(b, v, item);
+                    return Ok(vec![key, item]);
+                }
+            }
+        }
+        let v = self.expr(b, iter)?;
+        Ok(vec![self.over(b, iter, v, &i)?])
+    }
+
+    /// The loop part of `for x in value`, for strings, lists and dicts.
+    fn over(&mut self, b: &mut Body, node: &Expr, v: Val, i: &str) -> Result<Val> {
+        let place = self.place(b.m, node);
+        match self.kind(b, node, v.ty)? {
+            K::Str => {
+                b.line(format!("for (i64 {i} = 0; {i} < ({})->len; {i}++) {{", v.c));
+                Ok(self.value(b, STR, format!("py_index({}, {i}, {place})", v.c)))
+            }
+            K::List(e) => {
+                b.line(format!("for (i64 {i} = 0; {i} < ({})->len; {i}++) {{", v.c));
+                let item = self.unslot(&format!("({})->items[{i}]", v.c), e);
+                Ok(self.value(b, e, item))
+            }
+            K::Dict(k, _) => {
+                b.line(format!("for (i64 {i} = 0; {i} < ({})->keys.len; {i}++) {{", v.c));
+                let item = self.unslot(&format!("({})->keys.items[{i}]", v.c), k);
+                Ok(self.value(b, k, item))
+            }
+            K::Var => {
+                b.line(format!("for (i64 {i} = 0; {i} < 0; {i}++) {{"));
+                Ok(self.later(b, node))
+            }
+            _ => Err(self.err(b.m, node, "TypeError", format!("cannot loop over {}", self.t.name(v.ty)))),
+        }
+    }
+
+    fn assign_loop(&mut self, b: &mut Body, target: &Expr, items: Vec<Val>) -> Result<()> {
+        match (target, items.len()) {
+            (Expr::Tuple(t), n) if t.elts.len() == n => {
+                for (e, v) in t.elts.iter().zip(items) {
+                    self.assign(b, e, v)?;
+                }
+                Ok(())
+            }
+            (_, 1) => self.assign(b, target, items.into_iter().next().unwrap()),
+            _ => Err(self.err(b.m, target, "SyntaxError", "write two names here, like `for k, v in ...`")),
+        }
+    }
+
+    /// The C variable behind a name: (value, "is set" flag, type).
+    fn variable(&mut self, b: &mut Body, node: &impl Ranged, name: &str) -> Result<(String, String, Ty)> {
+        if b.func.is_some() && b.local_names.contains(name) {
+            let func = b.func.clone().unwrap();
+            let ty = self.t.var(format!("{func}.{name}"));
+            let ty = *b.locals.entry(name.to_string()).or_insert(ty);
+            return Ok((format!("v_{name}"), format!("s_{name}"), ty));
+        }
+        if matches!(self.names[b.m].get(name), Some(Sym::Func(..) | Sym::Module(_) | Sym::Class(_))) {
+            return Err(self.err(b.m, node, "TypeError", format!("`{name}` is a function, class or module and cannot be reassigned")));
+        }
+        let (m, name) = match self.names[b.m].get(name) {
+            Some(Sym::Global(m, n)) => (*m, n.clone()),
+            _ => (b.m, name.to_string()),
+        };
+        Ok(self.global(m, &name))
+    }
+
+    fn global(&mut self, m: usize, name: &str) -> (String, String, Ty) {
+        let ty = self.t.var(format!("g{m}.{name}"));
+        self.globals.insert((m, name.to_string()), ty);
+        (format!("g{m}_{name}"), format!("s{m}_{name}"), ty)
+    }
+
+    /// `obj.field` for a class instance; new fields appear when `self.x` is assigned.
+    fn field(&mut self, b: &mut Body, node: &impl Ranged, c: usize, obj: &str, name: &str, store: bool) -> Result<(String, Ty)> {
+        let found = self.classes[c].fields.iter().find(|f| f.0 == name).map(|f| f.1);
+        let ty = match found {
+            Some(ty) => ty,
+            None if store || !self.strict => {
+                let ty = self.t.var(format!("class{c}.{name}"));
+                if store {
+                    self.classes[c].fields.push((name.to_string(), ty));
+                    self.t.changes += 1;
+                }
+                ty
+            }
+            None => return Err(self.err(b.m, node, "AttributeError", format!("`{}` has no attribute `{name}`", self.classes[c].name))),
+        };
+        Ok((format!("({obj})->a_{name}"), ty))
+    }
+
+    fn declare_target(&mut self, b: &mut Body, target: &Expr, ty: Ty) -> Result<()> {
+        match target {
+            Expr::Name(n) => {
+                let (_, _, have) = self.variable(b, target, n.id.as_str())?;
+                self.unify(b.m, target, have, ty)
+            }
+            Expr::Attribute(a) => {
+                let obj = self.expr(b, &a.value)?;
+                if let K::Class(c) = self.kind(b, target, obj.ty)? {
+                    let (_, have) = self.field(b, target, c, &obj.c, a.attr.as_str(), true)?;
+                    self.unify(b.m, target, have, ty)?;
+                }
+                Ok(())
+            }
+            _ => Err(self.err(b.m, target, "SyntaxError", "a type hint belongs on a name")),
+        }
+    }
+
+    fn assign(&mut self, b: &mut Body, target: &Expr, v: Val) -> Result<()> {
+        let m = b.m;
+        if self.t.kind(v.ty) == K::None {
+            return Err(self.err(m, target, "TypeError", "cannot store None in a variable yet"));
+        }
+        match target {
+            Expr::Name(n) => {
+                let (slot, flag, ty) = self.variable(b, target, n.id.as_str())?;
+                let v = self.coerce(b, target, v, ty)?;
+                b.line(format!("{slot} = {}; {flag} = 1;", v.c));
+            }
+            Expr::Attribute(a) => {
+                let module = dotted(&a.value).and_then(|d| self.resolve_module(b, &d)).and_then(|f| self.module_index(&f));
+                if let Some(t) = module {
+                    let (slot, flag, ty) = self.global(t, a.attr.as_str());
+                    let v = self.coerce(b, target, v, ty)?;
+                    b.line(format!("{slot} = {}; {flag} = 1;", v.c));
+                    return Ok(());
+                }
+                let obj = self.expr(b, &a.value)?;
+                match self.kind(b, target, obj.ty)? {
+                    K::Class(c) => {
+                        let (slot, ty) = self.field(b, target, c, &obj.c, a.attr.as_str(), true)?;
+                        let v = self.coerce(b, target, v, ty)?;
+                        b.line(format!("{slot} = {};", v.c));
+                    }
+                    K::Var => {}
+                    _ => return Err(self.err(m, target, "TypeError", "cannot set attributes on this")),
+                }
+            }
+            Expr::Subscript(s) => {
+                let c = self.expr(b, &s.value)?;
+                let i = self.expr(b, &s.slice)?;
+                let place = self.place(m, target);
+                match self.kind(b, target, c.ty)? {
+                    K::List(e) => {
+                        self.unify(m, target, INT, i.ty)?;
+                        let v = self.coerce(b, target, v, e)?;
+                        let slot = self.slot(&v);
+                        b.line(format!("py_set({}, {}, {slot}, {place});", c.c, i.c));
+                    }
+                    K::Dict(k, e) => {
+                        let i = self.coerce(b, target, i, k)?;
+                        let v = self.coerce(b, target, v, e)?;
+                        let d = self.desc(k);
+                        let (key, slot) = (self.slot(&i), self.slot(&v));
+                        b.line(format!("py_dict_set({}, {key}, {slot}, &{d}, {place});", c.c));
+                    }
+                    K::Var => {}
+                    _ => return Err(self.err(m, target, "TypeError", format!("{} does not support item assignment", self.t.name(c.ty)))),
+                }
+            }
+            _ => return Err(self.err(m, target, "SyntaxError", "this kind of assignment is not supported yet")),
+        }
+        Ok(())
+    }
+
+    fn aug_assign(&mut self, b: &mut Body, a: &ast::StmtAugAssign) -> Result<()> {
+        let m = b.m;
+        let target = &*a.target;
+        // Evaluate the container or object once.
+        match target {
+            Expr::Subscript(s) => {
+                let c = self.expr(b, &s.value)?;
+                let i = self.expr(b, &s.slice)?;
+                let place = self.place(m, target);
+                let (old, i) = match self.kind(b, target, c.ty)? {
+                    K::List(e) => {
+                        self.unify(m, target, INT, i.ty)?;
+                        let raw = self.unslot(&format!("py_get({}, {}, {place})", c.c, i.c), e);
+                        (self.value(b, e, raw), i)
+                    }
+                    K::Dict(k, e) => {
+                        let i = self.coerce(b, target, i, k)?;
+                        let d = self.desc(k);
+                        let key = self.slot(&i);
+                        let raw = self.unslot(&format!("py_dict_get({}, {key}, &{d}, {place})", c.c), e);
+                        (self.value(b, e, raw), i)
+                    }
+                    K::Var => (self.later(b, target), i),
+                    _ => return Err(self.err(m, target, "TypeError", "this cannot be updated")),
+                };
+                let right = self.expr(b, &a.value)?;
+                let new = self.binop(b, a, a.op, old, right)?;
+                match self.t.kind(c.ty) {
+                    K::List(e) => {
+                        let new = self.coerce(b, target, new, e)?;
+                        let slot = self.slot(&new);
+                        b.line(format!("py_set({}, {}, {slot}, {place});", c.c, i.c));
+                    }
+                    K::Dict(k, e) => {
+                        let new = self.coerce(b, target, new, e)?;
+                        let d = self.desc(k);
+                        let (key, slot) = (self.slot(&i), self.slot(&new));
+                        b.line(format!("py_dict_set({}, {key}, {slot}, &{d}, {place});", c.c));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            Expr::Attribute(x) if dotted(&x.value).and_then(|d| self.resolve_module(b, &d)).is_none() => {
+                let obj = self.expr(b, &x.value)?;
+                let K::Class(c) = self.kind(b, target, obj.ty)? else {
+                    return match self.kind(b, target, obj.ty)? {
+                        K::Var => Ok(()),
+                        _ => Err(self.err(m, target, "TypeError", "cannot set attributes on this")),
+                    };
+                };
+                let (slot, ty) = self.field(b, target, c, &obj.c, x.attr.as_str(), false)?;
+                let old = self.value(b, ty, slot.clone());
+                let right = self.expr(b, &a.value)?;
+                if let (K::List(_), ast::Operator::Add) = (self.t.kind(ty), a.op) {
+                    self.unify(m, target, ty, right.ty)?;
+                    let place = self.place(m, target);
+                    b.line(format!("py_extend({}, {}, {place});", old.c, right.c));
+                    return Ok(());
+                }
+                let new = self.binop(b, a, a.op, old, right)?;
+                let new = self.coerce(b, target, new, ty)?;
+                b.line(format!("{slot} = {};", new.c));
+                Ok(())
+            }
+            _ => {
+                let left = self.expr(b, target)?;
+                let right = self.expr(b, &a.value)?;
+                // `xs += ys` changes the list in place, as in Python.
+                if let (K::List(_), ast::Operator::Add) = (self.t.kind(left.ty), a.op) {
+                    self.unify(m, target, left.ty, right.ty)?;
+                    let place = self.place(m, target);
+                    b.line(format!("py_extend({}, {}, {place});", left.c, right.c));
+                    return Ok(());
+                }
+                let new = self.binop(b, a, a.op, left, right)?;
+                self.assign(b, target, new)
+            }
+        }
+    }
+
+    // ----- expressions -----
+
+    fn load_global(&mut self, b: &mut Body, node: &impl Ranged, m: usize, name: &str) -> Result<Val> {
+        let ty = self.t.var(format!("g{m}.{name}"));
+        if !self.globals.contains_key(&(m, name.to_string())) {
+            if self.strict {
+                return Err(self.err(b.m, node, "NameError", format!("name `{name}` is not defined")));
+            }
+            return Ok(val("0", ty));
+        }
+        let place = self.place(b.m, node);
+        b.line(format!("py_need(s{m}_{name}, \"name '{name}' is not defined\", {place});"));
+        Ok(self.value(b, ty, format!("g{m}_{name}")))
+    }
+
+    /// Expands the first part of a dotted path through the file's imports.
+    fn resolve_module(&self, b: &Body, path: &str) -> Option<String> {
+        let (first, rest) = path.split_once('.').map_or((path, None), |(a, r)| (a, Some(r)));
+        if b.local_names.contains(first) {
+            return None;
+        }
+        match self.names[b.m].get(first) {
+            Some(Sym::Module(full)) => Some(match rest {
+                Some(r) => format!("{full}.{r}"),
+                None => full.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn expr(&mut self, b: &mut Body, e: &Expr) -> Result<Val> {
+        let m = b.m;
+        let place = self.place(m, e);
+        match e {
+            Expr::Constant(c) => match &c.value {
+                ast::Constant::None => Ok(val("0", NONE)),
+                ast::Constant::Bool(v) => Ok(val((*v as u8).to_string(), BOOL)),
+                ast::Constant::Str(s) => self.string(b, e, s),
+                ast::Constant::Int(i) => match i.to_string().parse::<i64>() {
+                    Ok(v) => Ok(val(format!("{v}LL"), INT)),
+                    Err(_) => Err(self.err(m, e, "OverflowError", "number does not fit in 64 bits")),
+                },
+                ast::Constant::Float(f) if f.is_finite() => Ok(val(format!("{f:e}"), FLOAT)),
+                _ => Err(self.err(m, e, "TypeError", "this kind of value is not supported yet")),
+            },
+            Expr::Name(n) => {
+                let name = n.id.to_string();
+                if let Some((_, v)) = b.comps.iter().rev().find(|c| c.0 == name) {
+                    return Ok(v.clone());
+                }
+                if b.func.is_some() && b.local_names.contains(&name) {
+                    let (slot, flag, ty) = self.variable(b, e, &name)?;
+                    b.line(format!("py_need({flag}, \"local variable '{name}' used before assignment\", {place});"));
+                    return Ok(self.value(b, ty, slot));
+                }
+                match self.names[m].get(&name).cloned() {
+                    Some(Sym::Global(t, n)) => self.load_global(b, e, t, &n),
+                    Some(_) => Err(self.err(m, e, "TypeError", format!("`{name}` is a function, class or module, not a value"))),
+                    None => self.load_global(b, e, m, &name),
+                }
+            }
+            Expr::Attribute(a) => {
+                let module = dotted(&a.value).and_then(|d| self.resolve_module(b, &d)).and_then(|f| self.module_index(&f));
+                if let Some(t) = module {
+                    return self.load_global(b, e, t, a.attr.as_str());
+                }
+                let obj = self.expr(b, &a.value)?;
+                match self.kind(b, e, obj.ty)? {
+                    K::Class(c) => {
+                        let (slot, ty) = self.field(b, e, c, &obj.c, a.attr.as_str(), false)?;
+                        let v = self.value(b, ty, slot);
+                        if self.t.is_pointer(ty) {
+                            b.line(format!("py_need({} != 0, \"attribute '{}' was never set\", {place});", v.c, a.attr));
+                        }
+                        Ok(v)
+                    }
+                    K::Var => Ok(self.later(b, e)),
+                    _ => Err(self.err(m, e, "AttributeError", format!("{} has no attribute `{}`", self.t.name(obj.ty), a.attr))),
+                }
+            }
+            Expr::BinOp(o) => {
+                let l = self.expr(b, &o.left)?;
+                let r = self.expr(b, &o.right)?;
+                self.binop(b, e, o.op, l, r)
+            }
+            Expr::UnaryOp(u) => {
+                let v = self.expr(b, &u.operand)?;
+                if u.op == ast::UnaryOp::Not {
+                    let t = self.truth(&v);
+                    return Ok(self.value(b, BOOL, format!("!{t}")));
+                }
+                match self.kind(b, e, v.ty)? {
+                    K::Float if u.op == ast::UnaryOp::USub => Ok(self.value(b, FLOAT, format!("-{}", v.c))),
+                    K::Float if u.op == ast::UnaryOp::UAdd => Ok(v),
+                    K::Int | K::Bool => Ok(match u.op {
+                        ast::UnaryOp::USub => self.value(b, INT, format!("py_sub(0, {}, {place})", v.c)),
+                        ast::UnaryOp::Invert => self.value(b, INT, format!("~(i64){}", v.c)),
+                        _ => val(v.c, INT),
+                    }),
+                    K::Var => Ok(self.later(b, e)),
+                    _ => Err(self.err(m, e, "TypeError", format!("bad operand: {}", self.t.name(v.ty)))),
+                }
+            }
+            Expr::BoolOp(o) => {
+                // Like Python, `a or b` yields one of the operands and skips the rest.
+                let first = self.expr(b, &o.values[0])?;
+                let result = b.temp();
+                b.line(format!("{} {result} = {};", self.t.c(first.ty), first.c));
+                for next in &o.values[1..] {
+                    let test = self.truth(&val(result.clone(), first.ty));
+                    let test = if o.op == ast::BoolOp::And { test } else { format!("!{test}") };
+                    b.line(format!("if ({test}) {{"));
+                    let v = self.expr(b, next)?;
+                    self.unify(m, next, first.ty, v.ty)?;
+                    b.line(format!("{result} = {};", v.c));
+                    b.line("}".into());
+                }
+                Ok(val(result, first.ty))
+            }
+            Expr::IfExp(i) => {
+                let t = self.condition(b, &i.test)?;
+                let key = self.key(m, e, "if");
+                let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+                let ty = self.t.var(key);
+                let result = b.temp();
+                b.line(format!("{} {result};", self.t.c(ty)));
+                b.line(format!("if ({t}) {{"));
+                let yes = self.expr(b, &i.body)?;
+                let yes = self.coerce(b, &*i.body, yes, ty)?;
+                b.line(format!("{result} = {};", yes.c));
+                b.line("} else {".into());
+                let no = self.expr(b, &i.orelse)?;
+                let no = self.coerce(b, &*i.orelse, no, ty)?;
+                b.line(format!("{result} = {};", no.c));
+                b.line("}".into());
+                Ok(val(result, ty))
+            }
+            Expr::Compare(c) => {
+                let result = b.temp();
+                b.line(format!("_Bool {result} = 0;"));
+                let mut left = self.expr(b, &c.left)?;
+                for (op, right) in c.ops.iter().zip(&c.comparators) {
+                    let right_val = self.expr(b, right)?;
+                    let test = self.compare(b, e, *op, &left, &right_val)?;
+                    b.line(format!("{result} = {test};"));
+                    b.line(format!("if ({result}) {{"));
+                    left = right_val;
+                }
+                for _ in &c.ops {
+                    b.line("}".into());
+                }
+                Ok(val(result, BOOL))
+            }
+            Expr::Subscript(s) => {
+                let v = self.expr(b, &s.value)?;
+                if let Expr::Slice(r) = &*s.slice {
+                    let mut ends = vec!["0".to_string(), "9223372036854775807LL".to_string()];
+                    for (n, x) in [&r.lower, &r.upper].into_iter().enumerate() {
+                        if let Some(x) = x {
+                            let i = self.expr(b, x)?;
+                            self.unify(m, &**x, INT, i.ty)?;
+                            ends[n] = i.c;
+                        }
+                    }
+                    if let Some(x) = &r.step {
+                        let step = self.expr(b, x)?;
+                        self.unify(m, &**x, INT, step.ty)?;
+                        let given = r.lower.is_some() as u8 | (r.upper.is_some() as u8) << 1;
+                        let rest = format!("{}, {}, {}, {given}, {place}", ends[0], ends[1], step.c);
+                        return match self.kind(b, e, v.ty)? {
+                            K::Str => Ok(self.value(b, STR, format!("py_slice_step({}, {rest})", v.c))),
+                            K::List(_) => Ok(self.value(b, v.ty, format!("py_list_step({}, {rest})", v.c))),
+                            K::Var => Ok(self.later(b, e)),
+                            _ => Err(self.err(m, e, "TypeError", "only str and list can be sliced")),
+                        };
+                    }
+                    return match self.kind(b, e, v.ty)? {
+                        K::Str => Ok(self.value(b, STR, format!("py_slice({}, {}, {}, {place})", v.c, ends[0], ends[1]))),
+                        K::List(_) => Ok(self.value(b, v.ty, format!("py_list_slice({}, {}, {}, {place})", v.c, ends[0], ends[1]))),
+                        K::Var => Ok(self.later(b, e)),
+                        _ => Err(self.err(m, e, "TypeError", "only str and list can be sliced")),
+                    };
+                }
+                let i = self.expr(b, &s.slice)?;
+                match self.kind(b, e, v.ty)? {
+                    K::Str => {
+                        self.unify(m, &*s.slice, INT, i.ty)?;
+                        Ok(self.value(b, STR, format!("py_index({}, {}, {place})", v.c, i.c)))
+                    }
+                    K::List(x) => {
+                        self.unify(m, &*s.slice, INT, i.ty)?;
+                        let raw = self.unslot(&format!("py_get({}, {}, {place})", v.c, i.c), x);
+                        Ok(self.value(b, x, raw))
+                    }
+                    K::Dict(k, x) => {
+                        let i = self.coerce(b, &*s.slice, i, k)?;
+                        let d = self.desc(k);
+                        let key = self.slot(&i);
+                        let raw = self.unslot(&format!("py_dict_get({}, {key}, &{d}, {place})", v.c), x);
+                        Ok(self.value(b, x, raw))
+                    }
+                    K::Var => Ok(self.later(b, e)),
+                    _ => Err(self.err(m, e, "TypeError", format!("{} cannot be indexed", self.t.name(v.ty)))),
+                }
+            }
+            Expr::List(l) => {
+                let key = self.key(m, e, "list");
+                let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+                let elem = self.t.var(format!("{key}e"));
+                let ty = self.t.keyed(key, K::List(elem));
+                let list = self.value(b, ty, format!("py_list({place})"));
+                for x in &l.elts {
+                    let v = self.expr(b, x)?;
+                    let v = self.coerce(b, x, v, elem)?;
+                    let slot = self.slot(&v);
+                    b.line(format!("py_append({}, {slot}, {place});", list.c));
+                }
+                Ok(list)
+            }
+            Expr::Dict(d) => {
+                let key = self.key(m, e, "dict");
+                let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+                let k = self.t.var(format!("{key}k"));
+                let v = self.t.var(format!("{key}v"));
+                let ty = self.t.keyed(key, K::Dict(k, v));
+                let dict = self.value(b, ty, format!("py_dict({place})"));
+                for (dk, dv) in d.keys.iter().zip(&d.values) {
+                    let Some(dk) = dk else {
+                        return Err(self.err(m, e, "SyntaxError", "`**` in dicts is not supported"));
+                    };
+                    let a = self.expr(b, dk)?;
+                    let a = self.coerce(b, dk, a, k)?;
+                    let x = self.expr(b, dv)?;
+                    let x = self.coerce(b, dv, x, v)?;
+                    let kd = self.desc(k);
+                    let (a, x) = (self.slot(&a), self.slot(&x));
+                    b.line(format!("py_dict_set({}, {a}, {x}, &{kd}, {place});", dict.c));
+                }
+                Ok(dict)
+            }
+            Expr::ListComp(l) => {
+                let key = self.key(m, e, "comp");
+                let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+                let elem = self.t.var(format!("{key}e"));
+                let ty = self.t.keyed(key, K::List(elem));
+                let list = self.value(b, ty, format!("py_list({place})"));
+                let depth = b.comps.len();
+                let mut closers = 0;
+                for g in &l.generators {
+                    let items = self.open_loop(b, &g.iter)?;
+                    closers += 1;
+                    match (&g.target, items.len()) {
+                        (Expr::Name(n), 1) => b.comps.push((n.id.to_string(), items[0].clone())),
+                        (Expr::Tuple(t), n) if t.elts.len() == n => {
+                            for (x, v) in t.elts.iter().zip(&items) {
+                                b.comps.push((dotted(x).unwrap_or_default(), v.clone()));
+                            }
+                        }
+                        _ => return Err(self.err(m, e, "SyntaxError", "unsupported loop variable")),
+                    }
+                    for cond in &g.ifs {
+                        let t = self.condition(b, cond)?;
+                        b.line(format!("if ({t}) {{"));
+                        closers += 1;
+                    }
+                }
+                let v = self.expr(b, &l.elt)?;
+                let v = self.coerce(b, &*l.elt, v, elem)?;
+                let slot = self.slot(&v);
+                b.line(format!("py_append({}, {slot}, {place});", list.c));
+                for _ in 0..closers {
+                    b.line("}".into());
+                }
+                b.comps.truncate(depth);
+                Ok(list)
+            }
+            Expr::JoinedStr(j) => {
+                let mut acc = self.string(b, e, "")?;
+                for part in &j.values {
+                    let piece = match part {
+                        Expr::FormattedValue(f) => {
+                            if f.conversion != ast::ConversionFlag::None {
+                                return Err(self.err(m, e, "SyntaxError", "`!r` and `!s` are not supported yet"));
+                            }
+                            let v = self.expr(b, &f.value)?;
+                            match &f.format_spec {
+                                None => self.to_str(b, e, v)?,
+                                Some(spec) => {
+                                    let text = match &**spec {
+                                        Expr::JoinedStr(s) => s.values.iter().filter_map(literal_str).collect::<String>(),
+                                        other => literal_str(other).unwrap_or_default().to_string(),
+                                    };
+                                    let places = text.strip_prefix('.').and_then(|t| t.strip_suffix('f')).and_then(|t| t.parse::<u8>().ok());
+                                    let Some(places) = places.filter(|p| *p <= 15) else {
+                                        return Err(self.err(m, e, "SyntaxError", "only formats like {x:.2f} are supported yet"));
+                                    };
+                                    let v = match self.kind(b, e, v.ty)? {
+                                        K::Var => val("0", FLOAT),
+                                        _ => self.coerce(b, e, v, FLOAT)?,
+                                    };
+                                    self.value(b, STR, format!("py_fixed({}, {places}, {place})", v.c))
+                                }
+                            }
+                        }
+                        other => self.expr(b, other)?,
+                    };
+                    acc = self.value(b, STR, format!("py_concat({}, {}, {place})", acc.c, piece.c));
+                }
+                Ok(acc)
+            }
+            Expr::Call(c) => self.call(b, e, c),
+            _ => Err(self.err(m, e, "SyntaxError", "this expression is not supported yet (no tuples, sets or lambdas)")),
+        }
+    }
+
+    fn binop(&mut self, b: &mut Body, node: &impl Ranged, op: ast::Operator, l: Val, r: Val) -> Result<Val> {
+        use ast::Operator as O;
+        let place = self.place(b.m, node);
+        let (lk, rk) = (self.kind(b, node, l.ty)?, self.kind(b, node, r.ty)?);
+        if lk == K::Var || rk == K::Var {
+            // A str or list on one side decides the result.
+            if op == O::Add || op == O::Mult {
+                for (k, t) in [(lk, l.ty), (rk, r.ty)] {
+                    if k == K::Str || matches!(k, K::List(_)) {
+                        return Ok(val("0", t));
+                    }
+                }
+            }
+            return Ok(self.later(b, node));
+        }
+        let ints = |k: K| k == K::Int || k == K::Bool;
+        let nums = |k: K| ints(k) || k == K::Float;
+        match (op, lk, rk) {
+            (O::Add, K::Str, K::Str) => return Ok(self.value(b, STR, format!("py_concat({}, {}, {place})", l.c, r.c))),
+            (O::Add, K::List(_), K::List(_)) => {
+                self.unify(b.m, node, l.ty, r.ty)?;
+                return Ok(self.value(b, l.ty, format!("py_list_concat({}, {}, {place})", l.c, r.c)));
+            }
+            (O::Mult, K::Str, k) if ints(k) => return Ok(self.value(b, STR, format!("py_repeat({}, {}, {place})", l.c, r.c))),
+            (O::Mult, K::List(_), k) if ints(k) => return Ok(self.value(b, l.ty, format!("py_list_repeat({}, {}, {place})", l.c, r.c))),
+            _ => {}
+        }
+        let symbol = match op {
+            O::Add => "+",
+            O::Sub => "-",
+            O::Mult => "*",
+            O::Div => "/",
+            O::FloorDiv => "//",
+            O::Mod => "%",
+            O::Pow => "**",
+            O::LShift => "<<",
+            O::RShift => ">>",
+            O::BitOr => "|",
+            O::BitAnd => "&",
+            O::BitXor => "^",
+            O::MatMult => "@",
+        };
+        let bad = format!("unsupported operand types for {symbol}: {} and {}", self.t.name(l.ty), self.t.name(r.ty));
+        if !nums(lk) || !nums(rk) || op == O::MatMult {
+            return Err(self.err(b.m, node, "TypeError", bad));
+        }
+        let (a, c) = (l.c, r.c);
+        if op == O::Div || lk == K::Float || rk == K::Float {
+            let (a, c) = (format!("(double)({a})"), format!("(double)({c})"));
+            let code = match op {
+                O::Add | O::Sub | O::Mult => format!("{a} {symbol} {c}"),
+                O::Div => format!("py_fdiv({a}, {c}, {place})"),
+                O::FloorDiv => format!("py_ffloordiv({a}, {c}, {place})"),
+                O::Mod => format!("py_fmod({a}, {c}, {place})"),
+                O::Pow => format!("py_fpow({a}, {c}, {place})"),
+                _ => return Err(self.err(b.m, node, "TypeError", bad)),
+            };
+            return Ok(self.value(b, FLOAT, code));
+        }
+        let code = match op {
+            O::Add => format!("py_add({a}, {c}, {place})"),
+            O::Sub => format!("py_sub({a}, {c}, {place})"),
+            O::Mult => format!("py_mul({a}, {c}, {place})"),
+            O::FloorDiv => format!("py_div({a}, {c}, {place})"),
+            O::Mod => format!("py_mod({a}, {c}, {place})"),
+            O::Pow => format!("py_pow({a}, {c}, {place})"),
+            O::LShift => format!("py_shl({a}, {c}, {place})"),
+            O::RShift => format!("py_shr({a}, {c}, {place})"),
+            _ => format!("(i64){a} {symbol} (i64){c}"),
+        };
+        Ok(self.value(b, INT, code))
+    }
+
+    fn compare(&mut self, b: &mut Body, node: &impl Ranged, op: ast::CmpOp, l: &Val, r: &Val) -> Result<String> {
+        use ast::CmpOp as C;
+        let (lk, rk) = (self.kind(b, node, l.ty)?, self.kind(b, node, r.ty)?);
+        if matches!(op, C::In | C::NotIn) {
+            let not = if op == C::NotIn { "!" } else { "" };
+            return Ok(match rk {
+                K::Str => {
+                    self.unify(b.m, node, STR, l.ty)?;
+                    format!("{not}(py_find({}, {}) >= 0)", r.c, l.c)
+                }
+                K::List(e) => {
+                    let v = self.coerce(b, node, l.clone(), e)?;
+                    let (d, slot) = (self.desc(e), self.slot(&v));
+                    format!("{not}(py_list_find({}, {slot}, &{d}) >= 0)", r.c)
+                }
+                K::Dict(k, _) => {
+                    let v = self.coerce(b, node, l.clone(), k)?;
+                    let (d, slot) = (self.desc(k), self.slot(&v));
+                    format!("{not}py_dict_has({}, {slot}, &{d})", r.c)
+                }
+                K::Var => "0".into(),
+                _ => return Err(self.err(b.m, node, "TypeError", format!("`in` does not work on {}", self.t.name(r.ty)))),
+            });
+        }
+        if lk == K::Var || rk == K::Var {
+            self.unify(b.m, node, l.ty, r.ty)?;
+            return Ok("0".into());
+        }
+        let symbol = match op {
+            C::Eq => "==",
+            C::NotEq => "!=",
+            C::Lt => "<",
+            C::LtE => "<=",
+            C::Gt => ">",
+            C::GtE => ">=",
+            _ => return Err(self.err(b.m, node, "SyntaxError", "`is` is not supported yet; use ==")),
+        };
+        let nums = |k: K| matches!(k, K::Int | K::Bool | K::Float);
+        if nums(lk) && nums(rk) {
+            return Ok(format!("({} {symbol} {})", l.c, r.c));
+        }
+        if lk == K::Str && rk == K::Str {
+            return Ok(format!("(py_str_cmp({}, {}) {symbol} 0)", l.c, r.c));
+        }
+        if matches!(op, C::Eq | C::NotEq) && self.t.unify(l.ty, r.ty) {
+            let d = self.desc(l.ty);
+            let (a, c) = (self.slot(l), self.slot(r));
+            let not = if op == C::NotEq { "!" } else { "" };
+            return Ok(format!("{not}py_eq({a}, {c}, &{d})"));
+        }
+        Err(self.err(b.m, node, "TypeError", format!("cannot compare {} with {}", self.t.name(l.ty), self.t.name(r.ty))))
+    }
+
+    // ----- calls -----
+
+    fn args(&mut self, b: &mut Body, c: &ast::ExprCall) -> Result<Vec<Val>> {
+        c.args.iter().map(|a| self.expr(b, a)).collect()
+    }
+
+    /// Calls a Python function; `this` is the object for a method call.
+    fn invoke(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, cname: &str, shown: &str, this: Option<Val>) -> Result<Val> {
+        let f = self.funcs[cname].clone();
+        if !c.keywords.is_empty() {
+            return Err(self.err(b.m, e, "SyntaxError", "keyword arguments are not supported yet"));
+        }
+        let skip = this.is_some() as usize;
+        if c.args.len() + skip != f.params.len() {
+            let want = f.params.len() - skip;
+            return Err(self.err(b.m, e, "TypeError", format!("{shown}() takes {want} arguments but {} were given", c.args.len())));
+        }
+        let mut list: Vec<String> = this.into_iter().map(|v| v.c).collect();
+        for (node, p) in c.args.iter().zip(&f.params[skip..]) {
+            let v = self.expr(b, node)?;
+            let v = self.coerce(b, node, v, p.1)?;
+            list.push(v.c);
+        }
+        Ok(self.value(b, f.ret, format!("{cname}({})", list.join(", "))))
+    }
+
+    fn construct(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, class: usize) -> Result<Val> {
+        let ty = self.class_type(class);
+        let place = self.place(b.m, e);
+        let obj = self.value(b, ty, format!("py_alloc(sizeof(struct C{class}), {place})"));
+        let name = self.classes[class].name.clone();
+        let init = method(self.classes[class].module, &name, "__init__");
+        if self.funcs.contains_key(&init) {
+            self.invoke(b, e, c, &init, &name, Some(obj.clone()))?;
+        } else if !c.args.is_empty() {
+            return Err(self.err(b.m, e, "TypeError", format!("{name}() takes no arguments")));
+        }
+        Ok(obj)
+    }
+
+    fn spawn(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall) -> Result<Val> {
+        let name = c.args.first().and_then(dotted).unwrap_or_default();
+        let cname = match self.names[b.m].get(&name) {
+            Some(Sym::Func(f)) => Some(f.clone()),
+            _ => name.rsplit_once('.').and_then(|(path, f)| {
+                let t = self.module_index(&self.resolve_module(b, path)?)?;
+                Some(format!("f{t}_{f}")).filter(|n| self.funcs.contains_key(n))
+            }),
+        };
+        let Some(cname) = cname else {
+            return Err(self.err(b.m, e, "TypeError", "tasks.spawn() takes a function name, then its arguments"));
+        };
+        let f = self.funcs[&cname].clone();
+        if c.args.len() - 1 != f.params.len() || !c.keywords.is_empty() {
+            return Err(self.err(b.m, e, "TypeError", format!("{name}() takes {} arguments", f.params.len())));
+        }
+        let place = self.place(b.m, e);
+        let k = self.thunks.len();
+        let fields: String = f.params.iter().enumerate().map(|(i, p)| format!(" {} a{i};", self.t.c(p.1))).collect();
+        let list: Vec<String> = (0..f.params.len()).map(|i| format!("a->a{i}")).collect();
+        self.thunks.push(format!(
+            "struct T{k} {{ char unused;{fields} }};\nstatic void run{k}(void *p) {{ struct T{k} *a = p; (void)a; {cname}({}); }}\n",
+            list.join(", ")
+        ));
+        let arg = b.temp();
+        b.line(format!("struct T{k} *{arg} = py_alloc(sizeof(struct T{k}), {place});"));
+        for (i, (node, p)) in c.args[1..].iter().zip(&f.params).enumerate() {
+            let v = self.expr(b, node)?;
+            let v = self.coerce(b, node, v, p.1)?;
+            b.line(format!("{arg}->a{i} = {};", v.c));
+        }
+        b.line(format!("k_tasks_spawn(run{k}, {arg}, {place});"));
+        Ok(val("0", NONE))
+    }
+
+    fn kernel_call(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, path: &str) -> Result<Val> {
+        let place = self.place(b.m, e);
+        let none = val("0", NONE);
+        // Settings are read at build time by `settings()`; nothing runs for them.
+        if path == "kernel.cpu.arch" || path == "kernel.filesys.type" {
+            return Ok(none);
+        }
+        if path == "kernel.tasks.spawn" {
+            return self.spawn(b, e, c);
+        }
+        let (func, params, ret): (&str, &[Ty], Ty) = match path {
+            "kernel.time.now" => ("k_time_now", &[], STR),
+            "kernel.time.time" => ("k_time_time", &[], INT),
+            "kernel.time.sleep" => ("k_time_sleep", &[FLOAT], NONE),
+            "kernel.time.sleep_ms" => ("k_time_sleep_ms", &[INT], NONE),
+            "kernel.sound.beep" => ("k_sound_beep", &[INT, INT], NONE),
+            "kernel.sound.play" => ("k_sound_play", &[STR], NONE),
+            "kernel.http.get" => ("k_http_get", &[STR], STR),
+            "kernel.http.post" => ("k_http_post", &[STR, STR], STR),
+            "kernel.tasks.run" => ("k_tasks_run", &[], NONE),
+            "kernel.tasks.pause" => ("k_tasks_pause", &[], NONE),
+            "kernel.tasks.exec" => ("k_tasks_exec", &[STR], NONE),
+            _ => return Err(self.err(b.m, e, "AttributeError", format!("`{path}` does not exist"))),
+        };
+        if func == "k_sound_play" || func == "k_tasks_exec" {
+            if !self.p.kernel.contains("filesys") {
+                return Err(self.err(b.m, e, "OSError", format!("{path}() needs `import kernel.filesys` and `kernel.filesys.type(\"fat32\")`")));
+            }
+            self.uses.insert(if func == "k_tasks_exec" { "exec" } else { "play" });
+        }
+        if !c.keywords.is_empty() || c.args.len() != params.len() {
+            return Err(self.err(b.m, e, "TypeError", format!("{path}() takes {} argument(s)", params.len())));
+        }
+        let mut list = Vec::new();
+        for (node, want) in c.args.iter().zip(params) {
+            let v = self.expr(b, node)?;
+            list.push(self.coerce(b, node, v, *want)?.c);
+        }
+        list.push(place);
+        let call = format!("{func}({})", list.join(", "));
+        if ret == NONE {
+            b.line(format!("{call};"));
+            Ok(none)
+        } else {
+            Ok(self.value(b, ret, call))
+        }
+    }
+
+    fn call(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall) -> Result<Val> {
+        let m = b.m;
+        if let Expr::Attribute(a) = &*c.func {
+            if let Some(path) = dotted(&c.func).and_then(|d| self.resolve_module(b, &d)) {
+                if path.starts_with("kernel.") {
+                    return self.kernel_call(b, e, c, &path);
+                }
+                if let Some((base, name)) = path.rsplit_once('.') {
+                    if let Some(t) = self.module_index(base) {
+                        let cname = format!("f{t}_{name}");
+                        if self.funcs.contains_key(&cname) {
+                            return self.invoke(b, e, c, &cname, name, None);
+                        }
+                        if let Some(class) = self.classes.iter().position(|k| k.module == t && k.name == name) {
+                            return self.construct(b, e, c, class);
+                        }
+                    }
+                }
+                // Not a function: perhaps a method on a variable in another module.
+                let base = path.rsplit_once('.').map_or("", |x| x.0);
+                if self.module_index(base).is_some() || self.module_index(&path).is_some() {
+                    return Err(self.err(m, e, "AttributeError", format!("`{path}` does not exist")));
+                }
+            }
+            let obj = self.expr(b, &a.value)?;
+            return self.method(b, e, c, obj, a.attr.as_str());
+        }
+
+        let Some(name) = dotted(&c.func) else {
+            return Err(self.err(m, e, "TypeError", "this cannot be called"));
+        };
+        if !b.local_names.contains(&name) {
+            match self.names[m].get(&name).cloned() {
+                Some(Sym::Func(f)) => return self.invoke(b, e, c, &f, &name, None),
+                Some(Sym::Class(k)) => return self.construct(b, e, c, k),
+                Some(Sym::Module(path)) if path.starts_with("kernel.") => return self.kernel_call(b, e, c, &path),
+                Some(_) => return Err(self.err(m, e, "TypeError", format!("`{name}` is not a function"))),
+                None => {}
+            }
+        }
+        self.builtin(b, e, c, &name)
+    }
+
+    fn method(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, obj: Val, name: &str) -> Result<Val> {
+        let m = b.m;
+        let place = self.place(m, e);
+        let kind = self.kind(b, e, obj.ty)?;
+        if let K::Class(k) = kind {
+            let class = &self.classes[k];
+            let cname = method(class.module, &class.name, name);
+            if !self.funcs.contains_key(&cname) {
+                return Err(self.err(m, e, "AttributeError", format!("`{}` has no method `{name}`", class.name)));
+            }
+            return self.invoke(b, e, c, &cname, name, Some(obj));
+        }
+        // `.sort(reverse=True)` is the only keyword argument methods take.
+        let mut reverse = "0".to_string();
+        for k in &c.keywords {
+            if name != "sort" || k.arg.as_ref().map(|a| a.as_str()) != Some("reverse") {
+                return Err(self.err(m, e, "TypeError", format!("{name}() does not accept this keyword")));
+            }
+            reverse = self.condition(b, &k.value)?;
+        }
+        let args = self.args(b, c)?;
+        if kind == K::Var {
+            // Guess from method names that only one type has.
+            match name {
+                "append" if args.len() == 1 => {
+                    let list = self.t.keyed(format!("append{}", obj.ty), K::List(args[0].ty));
+                    self.unify(m, e, obj.ty, list)?;
+                }
+                "upper" | "lower" | "strip" | "lstrip" | "rstrip" | "split" | "replace" | "startswith" | "endswith" => {
+                    self.unify(m, e, obj.ty, STR)?;
+                }
+                _ => {}
+            }
+            return Ok(self.later(b, e));
+        }
+        let bad = |s: &Self| s.err(m, e, "AttributeError", format!("{} has no method `{name}` with {} argument(s)", s.t.name(obj.ty), args.len()));
+        let o = obj.c.clone();
+        let none = val("0", NONE);
+        match kind {
+            K::File => match (name, args.len()) {
+                ("read", 0) => Ok(self.value(b, STR, format!("py_read({o}, {place})"))),
+                ("write", 1) => {
+                    self.unify(m, e, STR, args[0].ty)?;
+                    b.line(format!("py_write({o}, {}, {place});", args[0].c));
+                    Ok(none)
+                }
+                ("close", 0) => {
+                    b.line(format!("py_close({o});"));
+                    Ok(none)
+                }
+                _ => Err(bad(self)),
+            },
+            K::Str if name == "join" && args.len() == 1 => {
+                let list = self.t.keyed("list[str]".into(), K::List(STR));
+                self.unify(m, e, list, args[0].ty)?;
+                Ok(self.value(b, STR, format!("py_join({o}, {}, {place})", args[0].c)))
+            }
+            K::Str => {
+                for a in &args {
+                    self.unify(m, e, STR, a.ty)?;
+                }
+                let a = args.first().map(|v| v.c.clone()).unwrap_or_default();
+                let (ty, code) = match (name, args.len()) {
+                    ("upper", 0) => (STR, format!("py_upper({o}, {place})")),
+                    ("lower", 0) => (STR, format!("py_lower({o}, {place})")),
+                    ("strip", 0) => (STR, format!("py_strip({o}, 3, {place})")),
+                    ("lstrip", 0) => (STR, format!("py_strip({o}, 1, {place})")),
+                    ("rstrip", 0) => (STR, format!("py_strip({o}, 2, {place})")),
+                    ("replace", 2) => (STR, format!("py_replace({o}, {a}, {}, {place})", args[1].c)),
+                    ("find", 1) => (INT, format!("py_find({o}, {a})")),
+                    ("count", 1) => (INT, format!("py_count({o}, {a})")),
+                    ("startswith", 1) => (BOOL, format!("py_startswith({o}, {a})")),
+                    ("endswith", 1) => (BOOL, format!("py_endswith({o}, {a})")),
+                    ("isdigit", 0) => (BOOL, format!("py_isdigit({o})")),
+                    ("isalpha", 0) => (BOOL, format!("py_isalpha({o})")),
+                    ("split", 0) | ("split", 1) => {
+                        let ty = self.t.keyed("list[str]".into(), K::List(STR));
+                        let sep = if a.is_empty() { "0".into() } else { a };
+                        (ty, format!("py_split({o}, {sep}, {place})"))
+                    }
+                    _ => return Err(bad(self)),
+                };
+                Ok(self.value(b, ty, code))
+            }
+            K::List(x) => {
+                let d = self.desc(x);
+                match (name, args.len()) {
+                    ("append", 1) => {
+                        let v = self.coerce(b, e, args[0].clone(), x)?;
+                        let slot = self.slot(&v);
+                        b.line(format!("py_append({o}, {slot}, {place});"));
+                        Ok(none)
+                    }
+                    ("extend", 1) => {
+                        self.unify(m, e, obj.ty, args[0].ty)?;
+                        b.line(format!("py_extend({o}, {}, {place});", args[0].c));
+                        Ok(none)
+                    }
+                    ("insert", 2) => {
+                        self.unify(m, e, INT, args[0].ty)?;
+                        let v = self.coerce(b, e, args[1].clone(), x)?;
+                        let slot = self.slot(&v);
+                        b.line(format!("py_insert({o}, {}, {slot}, {place});", args[0].c));
+                        Ok(none)
+                    }
+                    ("pop", 0) | ("pop", 1) => {
+                        let i = match args.first() {
+                            Some(a) => {
+                                self.unify(m, e, INT, a.ty)?;
+                                a.c.clone()
+                            }
+                            None => "-1".into(),
+                        };
+                        let raw = self.unslot(&format!("py_pop_at({o}, {i}, {place})"), x);
+                        Ok(self.value(b, x, raw))
+                    }
+                    ("remove" | "index" | "count", 1) => {
+                        let v = self.coerce(b, e, args[0].clone(), x)?;
+                        let slot = self.slot(&v);
+                        Ok(match name {
+                            "remove" => {
+                                b.line(format!("py_remove({o}, {slot}, &{d}, {place});"));
+                                none
+                            }
+                            "index" => self.value(b, INT, format!("py_list_index({o}, {slot}, &{d}, {place})")),
+                            _ => self.value(b, INT, format!("py_list_count({o}, {slot}, &{d})")),
+                        })
+                    }
+                    ("sort", 0) => {
+                        b.line(format!("py_sort({o}, &{d}, {reverse}, {place});"));
+                        Ok(none)
+                    }
+                    ("reverse", 0) => {
+                        b.line(format!("py_reverse({o});"));
+                        Ok(none)
+                    }
+                    ("clear", 0) => {
+                        b.line(format!("({o})->len = 0;"));
+                        Ok(none)
+                    }
+                    ("copy", 0) => Ok(self.value(b, obj.ty, format!("py_list_slice({o}, 0, 9223372036854775807LL, {place})"))),
+                    _ => Err(bad(self)),
+                }
+            }
+            K::Dict(k, x) => {
+                let kd = self.desc(k);
+                match (name, args.len()) {
+                    ("get", 2) => {
+                        let key = self.coerce(b, e, args[0].clone(), k)?;
+                        let other = self.coerce(b, e, args[1].clone(), x)?;
+                        let (key, other) = (self.slot(&key), self.slot(&other));
+                        let raw = self.unslot(&format!("py_dict_get_or({o}, {key}, {other}, &{kd})"), x);
+                        Ok(self.value(b, x, raw))
+                    }
+                    ("pop", 1) => {
+                        let key = self.coerce(b, e, args[0].clone(), k)?;
+                        let key = self.slot(&key);
+                        let raw = self.unslot(&format!("py_dict_pop({o}, {key}, &{kd}, {place})"), x);
+                        Ok(self.value(b, x, raw))
+                    }
+                    ("keys", 0) | ("values", 0) => {
+                        let elem = if name == "keys" { k } else { x };
+                        let field = if name == "keys" { "keys" } else { "vals" };
+                        let ty = self.t.keyed(format!("listof{elem}"), K::List(elem));
+                        Ok(self.value(b, ty, format!("py_list_slice(&({o})->{field}, 0, 9223372036854775807LL, {place})")))
+                    }
+                    ("clear", 0) => {
+                        b.line(format!("({o})->keys.len = ({o})->vals.len = 0;"));
+                        Ok(none)
+                    }
+                    _ => Err(bad(self)),
+                }
+            }
+            _ => Err(bad(self)),
+        }
+    }
+
+    fn builtin(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, name: &str) -> Result<Val> {
+        let m = b.m;
+        let place = self.place(m, e);
+        if name == "print" {
+            let args = self.args(b, c)?;
+            let (mut sep, mut end) = (None, None);
+            for k in &c.keywords {
+                let v = self.expr(b, &k.value)?;
+                self.unify(m, &k.value, STR, v.ty)?;
+                match k.arg.as_ref().map(|a| a.as_str()) {
+                    Some("sep") => sep = Some(v.c),
+                    Some("end") => end = Some(v.c),
+                    _ => return Err(self.err(m, e, "TypeError", "print() accepts only `sep` and `end`")),
+                }
+            }
+            for (i, v) in args.into_iter().enumerate() {
+                if i > 0 {
+                    match &sep {
+                        Some(s) => b.line(format!("con_write(({s})->data, ({s})->len);")),
+                        None => b.line("con_putc(' ');".into()),
+                    }
+                }
+                let s = self.to_str(b, e, v)?;
+                b.line(format!("if ({0}) con_write(({0})->data, ({0})->len);", s.c));
+            }
+            match end {
+                Some(s) => b.line(format!("con_write(({s})->data, ({s})->len);")),
+                None => b.line("con_putc('\\n');".into()),
+            }
+            return Ok(val("0", NONE));
+        }
+
+        // `",".join(...)` style keyword: sorted(x, reverse=True)
+        let mut reverse = "0".to_string();
+        for k in &c.keywords {
+            if name != "sorted" || k.arg.as_ref().map(|a| a.as_str()) != Some("reverse") {
+                return Err(self.err(m, e, "TypeError", format!("{name}() does not accept this keyword")));
+            }
+            reverse = self.condition(b, &k.value)?;
+        }
+        if matches!(name, "list" | "sorted") && c.args.len() == 1 {
+            let key = self.key(m, e, "tolist");
+            let key = format!("{}{key}", b.func.as_deref().unwrap_or(""));
+            let elem = self.t.var(format!("{key}e"));
+            let ty = self.t.keyed(key, K::List(elem));
+            let list = self.value(b, ty, format!("py_list({place})"));
+            let items = self.open_loop(b, &c.args[0])?;
+            if items.len() != 1 {
+                return Err(self.err(m, e, "TypeError", "tuples are not supported yet"));
+            }
+            let v = self.coerce(b, e, items[0].clone(), elem)?;
+            let slot = self.slot(&v);
+            b.line(format!("py_append({}, {slot}, {place});", list.c));
+            b.line("}".into());
+            if name == "sorted" {
+                let d = self.desc(elem);
+                b.line(format!("py_sort({}, &{d}, {reverse}, {place});", list.c));
+            }
+            return Ok(list);
+        }
+
+        let args = self.args(b, c)?;
+        let (lo, hi) = match name {
+            "input" => (0, 1),
+            "open" | "round" => (1, 2),
+            "min" | "max" => (1, 16),
+            "len" | "str" | "int" | "float" | "bool" | "abs" | "ord" | "chr" | "sum" => (1, 1),
+            "eval" | "exec" => return Err(self.err(m, e, "SyntaxError", format!("{name}() is not supported"))),
+            _ => return Err(self.err(m, e, "NameError", format!("name `{name}` is not defined (or this built-in is not supported yet)"))),
+        };
+        if args.len() < lo || args.len() > hi {
+            return Err(self.err(m, e, "TypeError", format!("wrong number of arguments for {name}()")));
+        }
+        let first = args.first().cloned().unwrap_or_else(|| val("0", NONE));
+        match name {
+            "input" => {
+                self.uses.insert("input");
+                let prompt = if args.is_empty() { self.string(b, e, "")? } else { first };
+                self.unify(m, e, STR, prompt.ty)?;
+                Ok(self.value(b, STR, format!("py_input({}, {place})", prompt.c)))
+            }
+            "open" => {
+                if !self.p.kernel.contains("filesys") {
+                    return Err(self.err(m, e, "OSError", "open() needs a filesystem: add `import kernel.filesys` and `kernel.filesys.type(\"fat32\")`"));
+                }
+                let mode = match args.get(1) {
+                    Some(v) => v.clone(),
+                    None => self.string(b, e, "r")?,
+                };
+                self.unify(m, e, STR, first.ty)?;
+                self.unify(m, e, STR, mode.ty)?;
+                Ok(self.value(b, FILE, format!("py_open({}, {}, {place})", first.c, mode.c)))
+            }
+            "str" => self.to_str(b, e, first),
+            "bool" => {
+                let t = self.truth(&first);
+                Ok(self.value(b, BOOL, t))
+            }
+            "len" => Ok(match self.kind(b, e, first.ty)? {
+                K::Str | K::List(_) => self.value(b, INT, format!("({})->len", first.c)),
+                K::Dict(..) => self.value(b, INT, format!("({})->keys.len", first.c)),
+                K::Var => val("0", INT),
+                _ => return Err(self.err(m, e, "TypeError", format!("{} has no len()", self.t.name(first.ty)))),
+            }),
+            "int" => Ok(match self.kind(b, e, first.ty)? {
+                K::Str => self.value(b, INT, format!("py_int_str({}, {place})", first.c)),
+                K::Float => self.value(b, INT, format!("py_int_float({}, {place})", first.c)),
+                K::Int | K::Bool => self.value(b, INT, first.c),
+                K::Var => val("0", INT),
+                _ => return Err(self.err(m, e, "TypeError", format!("int() cannot convert {}", self.t.name(first.ty)))),
+            }),
+            "float" => Ok(match self.kind(b, e, first.ty)? {
+                K::Str => self.value(b, FLOAT, format!("py_float_str({}, {place})", first.c)),
+                K::Int | K::Bool | K::Float => self.value(b, FLOAT, format!("(double)({})", first.c)),
+                K::Var => val("0", FLOAT),
+                _ => return Err(self.err(m, e, "TypeError", format!("float() cannot convert {}", self.t.name(first.ty)))),
+            }),
+            "round" => {
+                let value = match self.kind(b, e, first.ty)? {
+                    K::Var => val("0", FLOAT),
+                    _ => self.coerce(b, e, first, FLOAT)?,
+                };
+                Ok(match args.get(1) {
+                    None => self.value(b, INT, format!("py_round({}, {place})", value.c)),
+                    Some(n) => {
+                        self.unify(m, e, INT, n.ty)?;
+                        self.value(b, FLOAT, format!("py_float_str(py_fixed({}, {}, {place}), {place})", value.c, n.c))
+                    }
+                })
+            }
+            "abs" => Ok(match self.kind(b, e, first.ty)? {
+                K::Float => self.value(b, FLOAT, format!("__builtin_fabs({})", first.c)),
+                K::Int | K::Bool => {
+                    let v = first.c;
+                    self.value(b, INT, format!("{v} < 0 ? py_sub(0, {v}, {place}) : {v}"))
+                }
+                K::Var => self.later(b, e),
+                _ => return Err(self.err(m, e, "TypeError", "abs() needs a number")),
+            }),
+            "sum" | "min" | "max" if args.len() == 1 => {
+                let x = match self.kind(b, e, first.ty)? {
+                    K::List(x) => x,
+                    K::Var => return Ok(self.later(b, e)),
+                    _ => return Err(self.err(m, e, "TypeError", format!("{name}() of one value needs a list"))),
+                };
+                if name == "sum" {
+                    return Ok(match self.kind(b, e, x)? {
+                        K::Float => self.value(b, FLOAT, format!("py_fsum({})", first.c)),
+                        K::Var => self.later(b, e),
+                        _ => {
+                            self.unify(m, e, INT, x)?;
+                            self.value(b, INT, format!("py_sum({}, {place})", first.c))
+                        }
+                    });
+                }
+                let d = self.desc(x);
+                let want = if name == "min" { -1 } else { 1 };
+                let raw = self.unslot(&format!("py_extreme({}, &{d}, {want}, {place})", first.c), x);
+                Ok(self.value(b, x, raw))
+            }
+            "min" | "max" => {
+                let op = if name == "min" { "<" } else { ">" };
+                let float = args.iter().any(|a| self.t.kind(a.ty) == K::Float);
+                let ty = if float { FLOAT } else { first.ty };
+                let start = self.coerce(b, e, first, ty)?;
+                let mut acc = self.value(b, ty, start.c);
+                for a in &args[1..] {
+                    let a = self.coerce(b, e, a.clone(), ty)?;
+                    let test = if self.t.kind(ty) == K::Str { format!("py_str_cmp({}, {}) {op} 0", a.c, acc.c) } else { format!("{} {op} {}", a.c, acc.c) };
+                    acc = self.value(b, ty, format!("{test} ? {} : {}", a.c, acc.c));
+                }
+                Ok(acc)
+            }
+            "ord" => {
+                self.unify(m, e, STR, first.ty)?;
+                Ok(self.value(b, INT, format!("py_ord({}, {place})", first.c)))
+            }
+            "chr" => {
+                self.unify(m, e, INT, first.ty)?;
+                Ok(self.value(b, STR, format!("py_chr({}, {place})", first.c)))
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+impl Body {
+    fn new(m: usize, func: Option<String>) -> Body {
+        Body {
+            m,
+            func,
+            out: String::new(),
+            local_names: HashSet::new(),
+            locals: BTreeMap::new(),
+            params: HashSet::new(),
+            comps: Vec::new(),
+            tries: Vec::new(),
+            has_try: false,
+            handling: Vec::new(),
+            tmp: 0,
+            loops: 0,
+        }
+    }
+    fn line(&mut self, s: String) {
+        self.out.push_str("    ");
+        self.out.push_str(&s);
+        self.out.push('\n');
+    }
+    fn temp(&mut self) -> String {
+        self.tmp += 1;
+        format!("t{}", self.tmp)
+    }
+}
+
+pub const ARCHES: &[&str] = &["x86-64", "x86", "aarch64", "riscv64"];
+
+/// Reads `kernel.cpu.arch()` and `kernel.filesys.type()`, which are build settings.
+pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<String> {
+    let mut found: Vec<(&str, String, Box<Error>)> = Vec::new();
+    for module in &p.modules {
+        let mut table: HashMap<String, String> = HashMap::new();
+        for stmt in &module.body {
+            match stmt {
+                Stmt::Import(i) => {
+                    for a in &i.names {
+                        let full = a.name.to_string();
+                        match &a.asname {
+                            Some(x) => {
+                                table.insert(x.to_string(), full);
+                            }
+                            None if full.starts_with("kernel") => {
+                                table.insert("kernel".into(), "kernel".into());
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                Stmt::ImportFrom(i) if i.module.as_ref().map(|m| m.as_str()) == Some("kernel") => {
+                    for a in &i.names {
+                        table.insert(a.asname.as_ref().unwrap_or(&a.name).to_string(), format!("kernel.{}", a.name));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for stmt in &module.body {
+            let Stmt::Expr(x) = stmt else { continue };
+            let Expr::Call(c) = &*x.value else { continue };
+            let Some(path) = dotted(&c.func) else { continue };
+            let (first, rest) = path.split_once('.').unwrap_or((&path, ""));
+            let Some(base) = table.get(first) else { continue };
+            let full = if rest.is_empty() { base.clone() } else { format!("{base}.{rest}") };
+            let key = match full.as_str() {
+                "kernel.cpu.arch" => "arch",
+                "kernel.filesys.type" => "fs",
+                _ => continue,
+            };
+            let value = match (c.args.len(), c.args.first().and_then(literal_str), c.keywords.is_empty()) {
+                (1, Some(v), true) => v.to_string(),
+                _ => return Err(module.err(stmt, "TypeError", format!("{full}() takes one fixed string, e.g. \"{}\"", if key == "arch" { "x86-64" } else { "fat32" }))),
+            };
+            found.push((key, value, module.err(stmt, "ValueError", "")));
+        }
+    }
+
+    let mut arch = None;
+    let mut fs: Option<String> = None;
+    for (key, value, mut at) in found {
+        if key == "arch" {
+            if arch.is_some() {
+                at.msg = "kernel.cpu.arch() may appear only once in the whole OS".into();
+                return Err(at);
+            }
+            if !ARCHES.contains(&value.as_str()) {
+                at.msg = format!("unknown architecture \"{value}\"; use one of {}", ARCHES.join(", "));
+                return Err(at);
+            }
+            arch = Some(value);
+        } else {
+            if value != "fat32" {
+                at.msg = format!("filesystem \"{value}\" is not supported yet; only \"fat32\"");
+                return Err(at);
+            }
+            fs = Some(value);
+        }
+    }
+    if p.kernel.contains("filesys") && fs.is_none() {
+        return Err(Box::new(Error::plain("main.py", "ValueError", "kernel.filesys is imported but kernel.filesys.type(\"fat32\") is never called at the top level")));
+    }
+    let chosen = arch.is_some();
+    let mut arch = arch.unwrap_or_else(|| if host == "x86_64" { "x86-64".into() } else { host.to_string() });
+    if let Some(bits) = bits {
+        let width = if arch == "x86" { 32 } else { 64 };
+        if bits != width {
+            if !chosen && matches!(arch.as_str(), "x86-64" | "x86") {
+                arch = if bits == 32 { "x86".into() } else { "x86-64".into() };
+            } else {
+                return Err(Box::new(Error::plain("main.py", "ValueError", format!("--{bits}bit does not match the {width}-bit architecture \"{arch}\""))));
+            }
+        }
+    }
+    if !ARCHES.contains(&arch.as_str()) {
+        return Err(Box::new(Error::plain("main.py", "ValueError", format!("your computer is {arch}, which is not supported; call kernel.cpu.arch()"))));
+    }
+    if arch != "x86-64" && arch != "x86" {
+        if let Some(k) = p.kernel.iter().find(|k| matches!(k.as_str(), "filesys" | "sound" | "http")) {
+            return Err(Box::new(Error::plain("main.py", "ImportError", format!("`kernel.{k}` has drivers only for x86-64, not {arch}"))));
+        }
+    }
+    Ok(arch)
+}
+
+pub fn compile(p: &Project) -> Result<Output> {
+    let mut c = Compiler {
+        p,
+        t: Types::new(),
+        funcs: BTreeMap::new(),
+        classes: Vec::new(),
+        globals: BTreeMap::new(),
+        errors: BTreeMap::new(),
+        names: Vec::new(),
+        strict: false,
+        uses: BTreeSet::new(),
+        strings: Vec::new(),
+        descs: BTreeMap::new(),
+        thunks: Vec::new(),
+    };
+    c.declare()?;
+    // Repeat until nothing new is learned about types, then check everything strictly.
+    for _ in 0..30 {
+        let before = (c.t.changes, c.globals.len());
+        c.pass()?;
+        if (c.t.changes, c.globals.len()) == before {
+            break;
+        }
+    }
+    c.strict = true;
+    c.pass()
+}

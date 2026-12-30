@@ -1,0 +1,24 @@
+#pragma once
+#include "runtime.h"
+static inline void outb(u16 p, u8 v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(p)); }
+static inline void outw(u16 p, u16 v) { __asm__ volatile("outw %0, %1" : : "a"(v), "Nd"(p)); }
+static inline void outl(u16 p, u32 v) { __asm__ volatile("outl %0, %1" : : "a"(v), "Nd"(p)); }
+static inline u8 inb(u16 p) { u8 v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+static inline u16 inw(u16 p) { u16 v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+static inline u32 inl(u16 p) { u32 v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
+
+/* Returns the PCI config address of a device, or 0. Also enables I/O, memory and DMA. */
+static inline u32 pci_find(u16 vendor, u16 device) {
+    for (u32 a = 0x80000000; a < 0x80000000 + (8 << 16); a += 0x100) {
+        outl(0xCF8, a);
+        if (inl(0xCFC) == ((u32)device << 16 | vendor)) {
+            outl(0xCF8, a | 4);
+            u32 cmd = inl(0xCFC);
+            outl(0xCF8, a | 4);
+            outl(0xCFC, cmd | 7);
+            return a;
+        }
+    }
+    return 0;
+}
+static inline u32 pci_read(u32 a, u8 off) { outl(0xCF8, a | off); return inl(0xCFC); }

@@ -1,0 +1,117 @@
+/* Heap with a conservative mark-and-sweep garbage collector. */
+#include "runtime.h"
+
+#define HEAP (48 * 1024 * 1024)
+#define GRAIN 16
+#define UNITS (HEAP / GRAIN)
+#define MARKS 65536
+
+__attribute__((section(".heap"), aligned(16))) static u8 heap[HEAP];
+/* Collector tables live outside .bss so that they are not scanned as roots. */
+__attribute__((section(".heap"))) static u8 starts[UNITS / 8];
+__attribute__((section(".heap"))) static u32 marks[MARKS];
+extern u8 _roots_start[], _roots_end[], _prog_start[], _prog_end[];
+
+/* Every block: 16 byte header {size in units, state} then the data. */
+typedef struct Block { u32 units, state; struct Block *next; } Block;
+enum { FREE, USED, MARKED };
+static Block *free_list;
+static int ready, top_mark, overflowed;
+
+static Block *block_at(u32 unit) { return (Block *)(heap + (u64)unit * GRAIN); }
+static void set_start(u32 u) { starts[u / 8] |= 1 << (u % 8); }
+
+typedef unsigned long word; /* the size of a pointer */
+static void mark_word(word w) {
+    if (w < (word)heap || w >= (word)heap + HEAP) return;
+    u32 u = (u32)((w - (word)heap) / GRAIN);
+    while (!(starts[u / 8] & (1 << (u % 8)))) {
+        if (!u) return;
+        if (!starts[u / 8] && u >= 8) u = (u / 8) * 8 - 1; else u--;
+    }
+    Block *b = block_at(u);
+    if (b->state != USED) return;
+    b->state = MARKED;
+    if (top_mark < MARKS) marks[top_mark++] = u; else overflowed = 1;
+}
+
+static void scan(const u8 *from, const u8 *to) {
+    for (const word *p = (const word *)(((word)from + sizeof(word) - 1) & ~(word)(sizeof(word) - 1)); (const u8 *)(p + 1) <= to; p++) mark_word(*p);
+}
+static void drain(void) {
+    while (top_mark) {
+        u32 u = marks[--top_mark];
+        Block *b = block_at(u);
+        scan((u8 *)b + GRAIN, (u8 *)b + (u64)b->units * GRAIN);
+    }
+}
+
+static void collect(void) {
+    Ctx regs;
+    py_setjmp(regs); /* puts callee-saved registers on the stack, which lives in .bss */
+    scan((const u8 *)regs, (const u8 *)regs + sizeof regs);
+    scan(_roots_start, _roots_end);
+    scan(_prog_start, _prog_end);
+    drain();
+    while (overflowed) {
+        overflowed = 0;
+        for (u32 u = 0; u < UNITS; u += block_at(u)->units)
+            if (block_at(u)->state == MARKED) {
+                scan((u8 *)block_at(u) + GRAIN, (u8 *)block_at(u) + (u64)block_at(u)->units * GRAIN);
+                drain();
+            }
+    }
+    /* Sweep, joining neighbouring free blocks. */
+    free_list = 0;
+    Block *last = 0;
+    for (u32 u = 0; u < UNITS;) {
+        Block *b = block_at(u);
+        u32 n = b->units;
+        if (b->state == MARKED) { b->state = USED; last = 0; }
+        else if (last) { last->units += n; starts[u / 8] &= ~(1 << (u % 8)); }
+        else { b->state = FREE; b->next = free_list; free_list = b; last = b; }
+        u += n;
+    }
+}
+
+static void *take(u32 need) {
+    for (Block **link = &free_list; *link; link = &(*link)->next) {
+        Block *b = *link;
+        if (b->units < need) continue;
+        if (b->units >= need + 2) {
+            u32 u = (u32)(((u8 *)b - heap) / GRAIN) + need;
+            Block *rest = block_at(u);
+            rest->units = b->units - need;
+            rest->state = FREE;
+            rest->next = b->next;
+            set_start(u);
+            *link = rest;
+            b->units = need;
+        } else *link = b->next;
+        b->state = USED;
+        u8 *data = (u8 *)b + GRAIN;
+        for (u64 i = 0; i < ((u64)b->units - 1) * GRAIN; i++) data[i] = 0;
+        return data;
+    }
+    return 0;
+}
+
+void *py_alloc(i64 n, const char *file, int line) {
+    if (!ready) {
+        for (u64 i = 0; i < sizeof starts; i++) starts[i] = 0;
+        free_list = block_at(0);
+        free_list->units = UNITS;
+        free_list->state = FREE;
+        free_list->next = 0;
+        set_start(0);
+        ready = 1;
+    }
+    if (n >= 0 && n < HEAP - GRAIN) {
+        u32 need = (u32)((n + GRAIN - 1) / GRAIN) + 1;
+        if (need < 2) need = 2;
+        void *p = take(need);
+        if (!p) { collect(); p = take(need); }
+        if (p) return p;
+    }
+    py_fail("MemoryError", "out of memory", file, line);
+}
