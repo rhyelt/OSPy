@@ -194,6 +194,8 @@ _Bool k_fs_exists(const Str *path, const char *file, int line);
 _Bool k_fs_isdir(const Str *path, const char *file, int line);
 void k_os_shutdown(const char *file, int line);
 void k_os_reboot(const char *file, int line);
+void k_os_install(_Bool erase, const char *file, int line);
+_Bool k_os_installed(const char *file, int line);
 void k_screen_clear(const char *file, int line);
 void k_screen_color(const Str *fg, const Str *bg, const char *file, int line);
 void k_screen_move(i64 x, i64 y, const char *file, int line);

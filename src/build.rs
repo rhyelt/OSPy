@@ -141,6 +141,12 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     compile::rewrite(&mut p.modules);
     let (arch, on_disk) = compile::settings(&p, std::env::consts::ARCH, bits)?;
     let c = compile::compile(&p)?;
+    // An OS that can install itself keeps its files on a disk of its own making.
+    let installable = c.uses.contains("install");
+    if installable && !matches!(arch.as_str(), "x86-64" | "x86") {
+        return Err(Box::new(Error::plain("main.py", "ImportError", format!("kernel.os.install() works only on x86, not {arch}"))));
+    }
+    let on_disk = on_disk || installable;
 
     let name = root.file_name().map_or("os".into(), |n| n.to_string_lossy().into_owned());
     // Outside the project, so build output is never copied into the OS.
@@ -272,7 +278,15 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
 
     let disk = out.join("disk.img");
     if on_disk {
-        fill_disk(&root, &work, &p, &bin_names, &bins, &disk)?;
+        stage(&root, &work, &p, &bin_names, &bins)?;
+        if installable {
+            // The disk to install on; left alone if something was installed there.
+            if !disk.exists() {
+                fs::File::create(&disk).and_then(|f| f.set_len(128 * 1024 * 1024)).map_err(io(&disk))?;
+            }
+        } else {
+            fill_disk(&work, &disk)?;
+        }
     } else {
         // Nothing before this section moves, so the .bin addresses stay right.
         write(&work.join("ramfs.bin"), ram_image(&root, &p, &bin_names, &bins)?)?;
@@ -306,13 +320,21 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     }
 
     let iso = out.join(format!("{name}.iso"));
-    make_iso(&work, cache.as_deref(), &image, &iso, font.is_some())?;
+    if installable {
+        disk_image(&work, &image)?;
+        install_iso(&work, &image, &iso, font.is_some())?;
+    } else {
+        make_iso(&work, cache.as_deref(), &image, &iso, font.is_some())?;
+    }
 
     let mut report = format!("Built {} ({arch})\n{summary}", iso.display());
     let mut qemu = format!("qemu-system-x86_64 -cdrom {}", iso.display());
     if on_disk {
         report.push_str(&format!("\nDisk: {}", disk.display()));
         qemu.push_str(&format!(" -drive file={},format=raw,if=ide,index=0 -boot d", disk.display()));
+    }
+    if installable {
+        report.push_str("\nAfter kernel.os.install(), start from the disk by running without -cdrom and -boot d.");
     }
     if has("sound") {
         qemu.push_str(" -audiodev pa,id=snd -device AC97,audiodev=snd -machine pcspk-audiodev=snd");
@@ -324,20 +346,81 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     Ok(report)
 }
 
+fn grub(name: &str, other: &str) -> Command {
+    Command::new(if program_path(name).is_some() { name } else { other })
+}
+
+fn platform(name: &str) -> Option<PathBuf> {
+    ["/usr/lib/grub", "/usr/share/grub2", "/usr/lib/grub2"].iter().map(|d| Path::new(d).join(name)).find(|d| d.is_dir())
+}
+
+/// A whole bootable disk as `kernel.os.install()` writes it: GRUB for BIOS, then one
+/// FAT32 partition with the kernel and the OS's files. It travels on the CD, compressed.
+fn disk_image(work: &Path, kernel: &[u8]) -> Result<()> {
+    const START: u64 = 2048; // sectors before the partition, where GRUB sits
+    let grub_files = platform("i386-pc").ok_or_else(|| fail("installing needs GRUB's i386-pc files"))?;
+    let tree = work.join("disk");
+    write(&work.join("installed.cfg"), "set gfxpayload=text\nmultiboot2 /boot/kernel.elf\nboot\n")?;
+    run(grub("grub-mkimage", "grub2-mkimage")
+        .current_dir(work)
+        .args(["-O", "i386-pc", "-c", "installed.cfg", "-p", "(hd0,msdos1)/boot/grub", "-o", "core.img", "biosdisk", "part_msdos", "fat", "multiboot2", "normal"]))?;
+    let core = fs::read(work.join("core.img")).map_err(io(work))?;
+    let boot = fs::read(grub_files.join("boot.img")).map_err(io(&grub_files))?;
+    if boot.len() < 440 || core.len() as u64 > (START - 1) * 512 {
+        return Err(fail("GRUB's boot files are not the expected size"));
+    }
+    // Room for the files and the kernel, and some to spare; FAT32 cannot be much smaller.
+    let files: u64 = walk(&tree).map_err(io(&tree))?;
+    let sectors = (40 * 1024 * 1024 + 2 * files + kernel.len() as u64).next_multiple_of(1024 * 1024) / 512;
+    let mut mbr = boot[..440].to_vec();
+    mbr.resize(512, 0);
+    mbr[446..454].copy_from_slice(&[0x80, 0x20, 0x21, 0, 0x0C, 0xFE, 0xFF, 0xFF]);
+    mbr[454..458].copy_from_slice(&(START as u32).to_le_bytes());
+    mbr[458..462].copy_from_slice(&((sectors - START) as u32).to_le_bytes());
+    mbr[510..].copy_from_slice(&[0x55, 0xAA]);
+    let path = work.join("iso/boot/disk.img");
+    let file = fs::File::create(&path).map_err(io(&path))?;
+    file.set_len(sectors * 512).map_err(io(&path))?;
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(&mbr, 0).and_then(|()| file.write_all_at(&core, 512)).map_err(io(&path))?;
+    drop(file);
+    let mut target = path.clone().into_os_string();
+    target.push(format!("@@{}", START * 512));
+    run(Command::new("mformat").arg("-i").arg(&target).args(["-F", "-c", "1", "-T"]).arg((sectors - START).to_string()).arg("::"))?;
+    copy_tree(work, &target)?;
+    let elf = work.join("kernel.copy");
+    write(&elf, kernel)?;
+    if !tree.join("boot").is_dir() {
+        run(Command::new("mmd").arg("-i").arg(&target).arg("::/boot"))?;
+    }
+    run(Command::new("mcopy").arg("-i").arg(&target).arg("-o").arg(&elf).arg("::/boot/kernel.elf"))?;
+    run(Command::new("gzip").args(["-n", "-f"]).arg(&path))?;
+    Ok(())
+}
+
+/// The bytes of all files under a folder.
+fn walk(folder: &Path) -> std::io::Result<u64> {
+    let mut total = 0;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        total += if entry.file_type()?.is_dir() { walk(&entry.path())? } else { entry.metadata()?.len() };
+    }
+    Ok(total)
+}
+
 /// GRUB for UEFI as one file with what it needs built in, both as the small disk
 /// the firmware boots from and as a plain file for tools that copy a CD onto a stick.
 fn efi_loader(work: &Path) -> Result<()> {
-    let tool = |name: &str, other: &str| Command::new(if program_path(name).is_some() { name } else { other });
     // Finds the CD it came from and reads the menu there.
     write(&work.join("early.cfg"), "search --set=root --file /boot/kernel.elf\nset prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n")?;
     let boot = work.join("iso/EFI/BOOT");
     fs::create_dir_all(&boot).map_err(io(&boot))?;
     let loader = boot.join("BOOTX64.EFI");
-    run(tool("grub-mkimage", "grub2-mkimage")
+    run(grub("grub-mkimage", "grub2-mkimage")
         .current_dir(work)
         .args(["-O", "x86_64-efi", "-c", "early.cfg", "-p", "/boot/grub", "-o"])
         .arg(&loader)
-        .args(["iso9660", "search", "search_fs_file", "configfile", "normal", "multiboot2", "test", "efi_gop", "part_gpt", "part_msdos"]))?;
+        .args(["iso9660", "search", "search_fs_file", "configfile", "normal", "multiboot2", "gzio", "test", "efi_gop", "part_gpt", "part_msdos"]))?;
     let size = fs::metadata(&loader).map_err(io(&loader))?.len() + 256 * 1024;
     let disk = work.join("iso/efi.img");
     fs::File::create(&disk).and_then(|f| f.set_len(size.next_multiple_of(64 * 1024))).map_err(io(&disk))?;
@@ -347,24 +430,56 @@ fn efi_loader(work: &Path) -> Result<()> {
     Ok(())
 }
 
+const MENU: &str = "set timeout=0\nset default=0\nmenuentry \"ospy\" {\n  if [ \"$grub_platform\" = \"efi\" ]; then\n    insmod efi_gop\n    \
+    set gfxpayload=1280x800x32,1024x768x32,auto\n  else\n    set gfxpayload=text\n  fi\n  multiboot2 /boot/kernel.elf\n  boot\n}\n";
+
+/// UEFI boot needs GRUB's EFI files, mtools and the font. Without them, only BIOS files go on the CD.
+fn uefi(has_font: bool) -> bool {
+    has_font && platform("x86_64-efi").is_some() && program_path("mformat").is_some()
+}
+
+/// Makes a CD from what is in `work/iso`.
+fn mkrescue(work: &Path, efi: bool, to: &Path) -> Result<()> {
+    // Fedora and others call it grub2-mkrescue.
+    let mut command = grub("grub-mkrescue", "grub2-mkrescue");
+    let bios = platform("i386-pc");
+    // Left to itself, grub-mkrescue adds every platform it has, several MB of them.
+    if let Some(bios) = &bios {
+        command.arg("-d").arg(bios);
+        if efi {
+            efi_loader(work)?;
+        }
+    }
+    // Only what the one menu entry needs.
+    command
+        .args(["--install-modules=multiboot2 gzio normal part_acorn part_amiga part_apple part_bsd part_dfly part_dvh part_gpt part_msdos part_plan part_sun part_sunpc all_video test", "--locales=", "--fonts=", "--themes=", "-o"])
+        .arg(to)
+        .arg(work.join("iso"));
+    if efi && bios.is_some() {
+        command.args(["--", "-boot_image", "any", "next", "-boot_image", "any", "efi_path=efi.img", "-boot_image", "isolinux", "partition_entry=gpt_basdat"]);
+    }
+    run(&mut command)?;
+    Ok(())
+}
+
+/// The CD of an OS that can install itself: it also carries the disk to write.
+fn install_iso(work: &Path, kernel: &[u8], iso: &Path, has_font: bool) -> Result<()> {
+    write(&work.join("iso/boot/grub/grub.cfg"), MENU.replace("  boot\n}", "  module2 /boot/disk.img.gz\n  boot\n}"))?;
+    write(&work.join("iso/boot/kernel.elf"), kernel)?;
+    mkrescue(work, uefi(has_font), iso)
+}
+
 /// The bootable CD. GRUB's part never changes, so it is made once around an
 /// empty space and each kernel is written straight into that space.
 fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path, has_font: bool) -> Result<()> {
-    // BIOS starts in text mode; UEFI has none, so it is asked for a picture screen.
-    const MENU: &str = "set timeout=0\nset default=0\nmenuentry \"ospy\" {\n  if [ \"$grub_platform\" = \"efi\" ]; then\n    insmod efi_gop\n    \
-        set gfxpayload=1280x800x32,1024x768x32,auto\n  else\n    set gfxpayload=text\n  fi\n  multiboot2 /boot/kernel.elf\n  boot\n}\n";
     const MARK: &[u8] = b"ospy: the kernel is written here";
-    // Fedora and others call it grub2-mkrescue.
-    let mkrescue = if program_path("grub-mkrescue").is_some() { "grub-mkrescue" } else { "grub2-mkrescue" };
-    let platform = |name: &str| ["/usr/lib/grub", "/usr/share/grub2", "/usr/lib/grub2"].iter().map(|d| Path::new(d).join(name)).find(|d| d.is_dir());
-    let bios = platform("i386-pc");
-    // UEFI boot needs GRUB's EFI files, mtools and the font. Without them, only BIOS files go on the CD.
-    let efi = has_font && platform("x86_64-efi").is_some() && program_path("mformat").is_some();
+    let efi = uefi(has_font);
     let space = kernel.len().next_power_of_two().max(64 * 1024);
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (MENU, &bios, efi, space, 4).hash(&mut h);
-    stamp(mkrescue, &mut h);
+    (MENU, platform("i386-pc"), efi, space, 5).hash(&mut h);
+    stamp("grub-mkrescue", &mut h);
+    stamp("grub2-mkrescue", &mut h);
     let template = cache.unwrap_or(work).join(format!("{:016x}.iso", h.finish()));
     if !template.is_file() {
         write(&work.join("iso/boot/grub/grub.cfg"), MENU)?;
@@ -373,23 +488,7 @@ fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path, has_fo
         write(&work.join("iso/boot/kernel.elf"), blank)?;
         // Through a temporary name, so another build never sees half a file.
         let tmp = template.with_extension(format!("{}", std::process::id()));
-        let mut command = Command::new(mkrescue);
-        // Left to itself, grub-mkrescue adds every platform it has, several MB of them.
-        if let Some(bios) = &bios {
-            command.arg("-d").arg(bios);
-            if efi {
-                efi_loader(work)?;
-            }
-        }
-        // Only what the one menu entry needs.
-        command
-            .args(["--install-modules=multiboot2 normal part_acorn part_amiga part_apple part_bsd part_dfly part_dvh part_gpt part_msdos part_plan part_sun part_sunpc all_video test", "--locales=", "--fonts=", "--themes=", "-o"])
-            .arg(&tmp)
-            .arg(work.join("iso"));
-        if efi && bios.is_some() {
-            command.args(["--", "-boot_image", "any", "next", "-boot_image", "any", "efi_path=efi.img", "-boot_image", "isolinux", "partition_entry=gpt_basdat"]);
-        }
-        run(&mut command)?;
+        mkrescue(work, efi, &tmp)?;
         fs::rename(&tmp, &template).map_err(io(&template))?;
     }
     // Where the empty space is gets written down, so the template is searched only once.
@@ -493,7 +592,8 @@ fn ram_image(root: &Path, p: &project::Project, bin_names: &[String], bins: &[Ve
 
 /// Makes the FAT32 disk match the OS folder, with .bin files in place of .py.
 /// Files the OS created itself are kept.
-fn fill_disk(root: &Path, work: &Path, p: &project::Project, bin_names: &[String], bins: &[Vec<u8>], disk: &Path) -> Result<()> {
+/// Lays out in one folder what goes on a disk.
+fn stage(root: &Path, work: &Path, p: &project::Project, bin_names: &[String], bins: &[Vec<u8>]) -> Result<()> {
     let tree = work.join("disk");
     fs::create_dir_all(&tree).map_err(io(&tree))?;
     for folder in &p.folders {
@@ -506,16 +606,21 @@ fn fill_disk(root: &Path, work: &Path, p: &project::Project, bin_names: &[String
     for (file, bin) in bin_names.iter().zip(bins) {
         write(&tree.join(file), bin)?;
     }
+    Ok(())
+}
 
+/// Copies the staged folder onto a disk image; `target` is mtools' name for the file system in it.
+fn copy_tree(work: &Path, target: &std::ffi::OsStr) -> Result<()> {
+    let tree = work.join("disk");
+    let entries: Vec<PathBuf> = fs::read_dir(&tree).map_err(io(&tree))?.map(|e| e.map(|e| e.path())).collect::<std::io::Result<_>>().map_err(io(&tree))?;
+    run(Command::new("mcopy").arg("-i").arg(target).args(["-o", "-s", "-Q"]).args(entries).arg("::/"))?;
+    Ok(())
+}
+
+fn fill_disk(work: &Path, disk: &Path) -> Result<()> {
     if !disk.exists() {
         fs::File::create(disk).and_then(|f| f.set_len(64 * 1024 * 1024)).map_err(io(disk))?;
         run(Command::new("mformat").arg("-i").arg(disk).args(["-F", "::"]))?;
     }
-    let mut copy = Command::new("mcopy");
-    copy.arg("-i").arg(disk).args(["-o", "-s", "-Q"]);
-    for entry in fs::read_dir(&tree).map_err(io(&tree))? {
-        copy.arg(entry.map_err(io(&tree))?.path());
-    }
-    run(copy.arg("::/"))?;
-    Ok(())
+    copy_tree(work, disk.as_os_str())
 }

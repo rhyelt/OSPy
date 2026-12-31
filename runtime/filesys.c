@@ -1,10 +1,13 @@
-/* kernel.filesys (fat32): read files from the first ATA disk. */
+/* kernel.filesys (fat32): files on the first ATA disk, or in memory on a CD that can install itself. */
 #include "x86_io.h"
 void *memcpy(void *, const void *, __SIZE_TYPE__);
 
 static u32 info_sector;
 static u32 fat_start, data_start, root_cluster, per_cluster, fat_size, fats, clusters;
 static int mounted;
+static u8 *volume;          /* a whole disk in memory, used instead of the real one */
+static u32 volume_sectors;
+static u32 partition;       /* where the file system starts */
 
 static int wait_disk(int data) {
     for (int i = 0; i < 1000000; i++) {
@@ -69,7 +72,7 @@ static int transfer_dma(u32 lba, u32 count, u8 *data, int writing) {
     return 1;
 }
 
-static int transfer(u32 lba, u32 count, u8 *data, int writing) {
+static int disk_transfer(u32 lba, u32 count, u8 *data, int writing) {
     if (!wait_disk(0)) return 0;
     if (dma) {
         if (transfer_dma(lba, count, data, writing)) return 1;
@@ -83,6 +86,15 @@ static int transfer(u32 lba, u32 count, u8 *data, int writing) {
         else insw(0x1F0, data, 256);
     }
     return !writing || wait_disk(0);
+}
+/* Sectors of the file system. */
+static int transfer(u32 lba, u32 count, u8 *data, int writing) {
+    lba += partition;
+    if (!volume) return disk_transfer(lba, count, data, writing);
+    if (lba > volume_sectors || count > volume_sectors - lba) return 0;
+    u8 *at = volume + (u64)lba * 512;
+    memcpy(writing ? at : data, writing ? data : at, count * 512);
+    return 1;
 }
 static int read_sector(u32 lba, u8 *out) { return transfer(lba, 1, out, 0); }
 static int write_sector(u32 lba, const u8 *in) { return transfer(lba, 1, (u8 *)in, 1); }
@@ -100,7 +112,16 @@ static u32 le32(const u8 *p) { return le16(p) | le16(p + 2) << 16; }
 void fs_init(void) {
     u8 b[512];
     dma_init();
-    if (!read_sector(0, b) || le16(b + 510) != 0xAA55 || le16(b + 11) != 512) return;
+    if (py_volume) {
+        volume = (u8 *)(__UINTPTR_TYPE__)py_volume;
+        volume_sectors = (py_volume_end - py_volume) / 512;
+    }
+    if (!read_sector(0, b) || le16(b + 510) != 0xAA55) return;
+    if (le16(b + 11) != 512 && b[450] == 0x0C) { /* a partition table: the files are in the first partition */
+        partition = le32(b + 454);
+        if (!read_sector(0, b)) return;
+    }
+    if (le16(b + 510) != 0xAA55 || le16(b + 11) != 512) return;
     per_cluster = b[13];
     fat_start = le16(b + 14);
     fats = b[16];
@@ -671,3 +692,36 @@ void k_fs_cd(const Str *path, const char *file, int line) {
 const Str *k_fs_cwd(const char *file, int line) { (void)file; (void)line; return py_cstr(cwd); }
 _Bool k_fs_exists(const Str *path, const char *file, int line) { Place p; walk(path, &p, file, line); return p.found; }
 _Bool k_fs_isdir(const Str *path, const char *file, int line) { Place p; walk(path, &p, file, line); return p.found && p.is_dir; }
+
+/* ----- kernel.os: installing onto the disk ----- */
+_Bool k_os_installed(const char *file, int line) {
+    (void)file; (void)line;
+    return !volume && partition;
+}
+
+void k_os_install(_Bool erase, const char *file, int line) {
+    static u8 first[512];
+    if (!volume) py_fail("OSError", partition ? "this OS is already installed" : "install from the CD the build made", file, line);
+    if (py_uefi) py_fail("OSError", "installing needs a BIOS boot, not UEFI", file, line);
+    outb(0x1F6, 0xE0);
+    outb(0x1F7, 0xEC); /* identify */
+    u8 status = inb(0x1F7);
+    if (!status || status == 0xFF || !wait_disk(1)) py_fail("OSError", "no hard disk to install on", file, line);
+    static u16 identity[256];
+    insw(0x1F0, identity, 256);
+    if ((identity[60] | (u32)identity[61] << 16) < volume_sectors) py_fail("OSError", "the hard disk is too small", file, line);
+    /* A disk with anything at its start is in use. */
+    for (u32 lba = 0; !erase && lba < 64; lba++) {
+        if (!disk_transfer(lba, 1, first, 0)) py_fail("OSError", "disk read failed", file, line);
+        for (int i = 0; i < 512; i++)
+            if (first[i]) py_fail("OSError", "the disk has data on it; install(erase=True) would destroy all of it", file, line);
+    }
+    if (!table_flush()) py_fail("OSError", "disk write failed", file, line);
+    /* The first sectors go last, so that a disk half written does not look bootable. */
+    for (u32 done = 128; done < volume_sectors + 128; done += 128) {
+        u32 lba = done < volume_sectors ? done : 0;
+        u32 count = volume_sectors - lba < 128 ? volume_sectors - lba : 128;
+        if (!disk_transfer(lba, count, volume + (u64)lba * 512, 1)) py_fail("OSError", "disk write failed", file, line);
+    }
+    flush_disk();
+}

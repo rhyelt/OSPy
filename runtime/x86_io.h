@@ -32,4 +32,7 @@ extern const u8 py_font[95][16];
 void text_repaint(void);
 /* Where the machine's ACPI tables start, as GRUB reports it; 0 if unknown. */
 extern u32 acpi_rsdt;
+/* The disk image GRUB loaded beside the kernel, for an OS that can install itself; 0 if none. */
+extern u32 py_volume, py_volume_end;
+extern int py_uefi;
 

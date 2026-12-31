@@ -10,6 +10,10 @@ impl<'a> Compiler<'a> {
         if path == "kernel.cpu.arch" || path == "kernel.filesys.type" {
             return Ok(none);
         }
+        // These two need the whole disk machinery in the build.
+        if path == "kernel.os.install" || path == "kernel.os.installed" {
+            self.uses.insert("install");
+        }
         if path == "kernel.tasks.spawn" {
             return self.spawn(b, e, c);
         }
@@ -85,6 +89,8 @@ impl<'a> Compiler<'a> {
 const TABLE: &str = "\
 os.shutdown
 os.reboot
+os.install erase:b=0
+os.installed >b
 time.now >s
 time.time >i
 time.sleep seconds:f

@@ -17,6 +17,33 @@ runs, `finally` blocks included.
 
 x86 uses ACPI. If a machine cannot be switched off, it says it is safe to turn off and halts.
 
+### Installing onto a disk (x86, BIOS boot)
+
+| Call | Does |
+|---|---|
+| `kernel.os.installed()` | `True` when the OS booted from the disk, `False` when it booted from the CD. |
+| `kernel.os.install()` | Writes the OS and its files onto the first IDE disk, so it boots without the CD. |
+| `kernel.os.install(erase=True)` | The same, on a disk that already holds data. **Everything on that disk is lost.** |
+
+A program that uses either call gets a filesystem (FAT32). Booted from the CD, its files live
+in memory and are copied to the disk by `install()`, including changes made before that.
+
+`install()` raises `OSError` if the disk has data and `erase` is not set, if there is no disk
+or it is too small, after a UEFI boot, or if the OS is already installed.
+
+Limits: the whole disk is taken (no installing alongside another system), the partition is
+about 40 MB, and only IDE disks are supported, not SATA in AHCI mode or NVMe.
+
+```python
+import kernel.os
+
+if not kernel.os.installed():
+    if input("Install to the disk? (yes/no) ") == "yes":
+        kernel.os.install()
+        kernel.os.reboot()
+```
+
+
 ## kernel.filesys
 ```python
 import kernel.filesys
