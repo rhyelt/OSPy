@@ -22,9 +22,11 @@ static int read_sector(u32 lba, u8 *out) { return transfer(lba, 1, out, 0); }
 static int write_sector(u32 lba, const u8 *in) { return transfer(lba, 1, (u8 *)in, 1); }
 static void flush_disk(void) { if (!fs_source.memory) disk_flush(fs_source.disk); }
 
-/* One sector of the allocation table is kept in memory; chains are read from it. */
-__attribute__((aligned(8))) static u8 table[512]; /* read as words: ARM with no MMU insists */
-static u32 table_at;
+/* A stretch of the allocation table is kept in memory; chains are read from it. Only one of
+   its sectors is ever waiting to be written, so the writes reach the disk in the order made. */
+#define TABLE 8
+__attribute__((aligned(8))) static u8 table[TABLE * 512]; /* read as words: ARM with no MMU insists */
+static u32 table_at, table_len, dirty_at;
 static int table_dirty;
 static int table_flush(void);
 static u32 free_hint = 2;
@@ -37,7 +39,7 @@ int fs_mount(Source source) {
     table_flush();
     fs_source = source;
     mounted = 0;
-    table_at = 0;
+    table_len = 0;
     if (!read_sector(0, b) || le16(b + 510) != 0xAA55 || le16(b + 11) != 512 || le16(b + 22)) return 0; /* FAT32 */
     /* A damaged disk must give an error, so every number here is checked before use. */
     u32 size = b[13], total = le16(b + 19) ? le16(b + 19) : le32(b + 32), at = le16(b + 14), copies = b[16], each = le32(b + 36), root = le32(b + 44);
@@ -86,14 +88,23 @@ void fs_init(void) {
 }
 
 static int valid(u32 c) { return c >= 2 && c - 2 < clusters; }
+static void io_fail(const char *file, int line);
 static u32 *entry_for(u32 c, const char *file, int line) {
     if (!valid(c)) py_fail("OSError", "the file system is damaged", file, line);
     u32 lba = fat_start + c / 128;
-    if (lba != table_at) {
-        if (!table_flush() || !read_sector(lba, table)) py_fail("OSError", "disk read failed", file, line);
+    if (lba - table_at >= table_len) {
+        u32 n = fat_start + fat_size - lba < TABLE ? fat_start + fat_size - lba : TABLE;
+        if (!table_flush()) io_fail(file, line);
+        table_len = 0;
+        /* A bad sector further on must not hide this one. */
+        if (!transfer(lba, n, table, 0)) {
+            n = 1;
+            if (!read_sector(lba, table)) py_fail("OSError", "disk read failed", file, line);
+        }
         table_at = lba;
+        table_len = n;
     }
-    return (u32 *)table + c % 128;
+    return (u32 *)(table + (lba - table_at) * 512) + c % 128;
 }
 /* The cluster after c; a number that cannot be one ends the chain. */
 static u32 next_cluster(u32 c, const char *file, int line) {
@@ -125,7 +136,7 @@ static int table_flush(void) {
     if (!table_dirty) return 1;
     table_dirty = 0;
     for (u32 f = 0; f < fats; f++)
-        if (!write_sector(table_at + f * fat_size, table)) return 0;
+        if (!write_sector(dirty_at + f * fat_size, table + (dirty_at - table_at) * 512)) return 0;
     return 1;
 }
 /* Every operation that changed the table ends here. */
@@ -145,7 +156,10 @@ static void set_fat(u32 c, u32 value, const char *file, int line) {
         info_sector = 0;
     }
     u32 *e = entry_for(c, file, line);
+    u32 lba = fat_start + c / 128;
+    if (table_dirty && dirty_at != lba && !table_flush()) io_fail(file, line);
     *e = (*e & 0xF0000000) | value;
+    dirty_at = lba;
     table_dirty = 1;
 }
 
@@ -188,10 +202,21 @@ static int slot(u32 dir, u32 i, u32 *lba, u32 *off, const char *file, int line) 
 
 typedef struct {
     char name[261];
-    u32 cluster, size;
-    int is_dir;
+    u32 cluster, size, sum;
+    int is_dir, summed; /* whether `sum` is the CRC-32 of the contents */
     u32 first, last; /* entry numbers: long-name parts, then the short entry */
 } Entry;
+
+/* A file OSPy writes carries the CRC-32 of its contents where FAT32 keeps the creation time:
+   a mark no other system writes, the sum, and a check of the sum, size, time of change and
+   first cluster, so that a change made elsewhere is not mistaken for damage. */
+#define SUMMED 0xCE
+static u32 sum_check(const u8 *e) {
+    u8 b[18];
+    memcpy(b, e + 14, 18);
+    b[4] = b[5] = 0; /* where the check itself goes */
+    return crc32(b, 18) & 0xFFFF;
+}
 
 static const int lfn_at[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
 
@@ -227,6 +252,8 @@ static int next_entry(u32 dir, u32 *i, Entry *out, const char *file, int line) {
         out->cluster = le16(e + 26) | le16(e + 20) << 16;
         out->size = le32(e + 28);
         out->is_dir = (e[11] & 0x10) != 0;
+        out->summed = e[13] == SUMMED && sum_check(e) == le16(e + 18);
+        out->sum = le32(e + 14);
         out->last = (*i)++;
         return 1;
     }
@@ -453,6 +480,7 @@ static const Str empty = {0, ""};
 static const Str *contents(const Place *p, const char *file, int line) {
     char *data = py_alloc((i64)p->entry.size + 1, file, line);
     load(p->cluster, p->entry.size, (u8 *)data, file, line);
+    if (p->entry.summed && crc32(data, p->entry.size) != p->entry.sum) py_fail("OSError", "the file is damaged", file, line);
     Str *s = py_alloc(sizeof(Str), file, line);
     s->len = p->entry.size; s->data = data;
     return s;
@@ -511,9 +539,12 @@ static void save(const Str *path, const Str *s, const char *file, int line) {
     u8 *e = b + off;
     e[26] = first; e[27] = first >> 8; e[20] = first >> 16; e[21] = first >> 24;
     for (int i = 0; i < 4; i++) e[28 + i] = (u32)s->len >> (8 * i);
-    u8 born[6] = {e[14], e[15], e[16], e[17]};
     stamp(e);
-    for (int i = 0; i < 4; i++) e[14 + i] = born[i];
+    u32 sum = crc32(s->data, s->len), check;
+    e[13] = SUMMED;
+    for (int i = 0; i < 4; i++) e[14 + i] = sum >> (8 * i);
+    check = sum_check(e);
+    e[18] = check; e[19] = check >> 8;
     write_or_fail(lba, b, file, line);
     commit(file, line);
     if (p.found && p.cluster) {

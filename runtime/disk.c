@@ -260,11 +260,15 @@ static u64 le(const u8 *p, int bytes) {
 }
 
 u32 crc32(const void *data, u32 n) {
+    static u32 table[256]; /* made on first use: a bit at a time is too slow for file contents */
+    if (!table[1])
+        for (u32 b = 0; b < 256; b++) {
+            u32 c = b;
+            for (int i = 0; i < 8; i++) c = c >> 1 ^ (0xEDB88320 & -(c & 1));
+            table[b] = c;
+        }
     u32 c = 0xFFFFFFFF;
-    for (const u8 *p = data; n--;) {
-        c ^= *p++;
-        for (int i = 0; i < 8; i++) c = c >> 1 ^ (0xEDB88320 & -(c & 1));
-    }
+    for (const u8 *p = data; n--;) c = c >> 8 ^ table[(c ^ *p++) & 255];
     return ~c;
 }
 
