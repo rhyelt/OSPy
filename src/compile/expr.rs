@@ -74,6 +74,13 @@ impl<'a> Compiler<'a> {
                     None => self.load_global(b, e, m, &name),
                 }
             }
+            Expr::Attribute(a) if a.attr.as_str() == "__name__" && self.type_of(b, &a.value).is_some() => {
+                let x = self.type_of(b, &a.value).unwrap().clone();
+                let v = self.raw(b, &x)?;
+                let d = self.desc(v.ty);
+                let slot = self.slot(&v);
+                Ok(self.value(b, STR, format!("py_type({slot}, &{d}, 0, {place})")))
+            }
             Expr::Attribute(a) => {
                 let module = dotted(&a.value).and_then(|d| self.resolve_module(b, &d)).and_then(|f| self.module_index(&f));
                 if let Some(t) = module {
@@ -96,6 +103,9 @@ impl<'a> Compiler<'a> {
                     K::Var => Ok(self.later(b, e)),
                     _ => Err(self.err(m, e, "AttributeError", format!("{} has no attribute `{}`", self.t.name(obj.ty), a.attr))),
                 }
+            }
+            Expr::BinOp(o) if o.op == ast::Operator::Mod && literal_str(&o.left).is_some() => {
+                self.percent(b, e, literal_str(&o.left).unwrap_or_default(), &o.right)
             }
             Expr::BinOp(o) => {
                 let l = self.expr(b, &o.left)?;
@@ -173,14 +183,7 @@ impl<'a> Compiler<'a> {
             Expr::Subscript(s) => {
                 let v = self.expr(b, &s.value)?;
                 if let Expr::Slice(r) = &*s.slice {
-                    let mut ends = vec!["0".to_string(), "9223372036854775807LL".to_string()];
-                    for (n, x) in [&r.lower, &r.upper].into_iter().enumerate() {
-                        if let Some(x) = x {
-                            let i = self.expr(b, x)?;
-                            self.unify(m, &**x, INT, i.ty)?;
-                            ends[n] = i.c;
-                        }
-                    }
+                    let ends = self.slice_ends(b, r)?;
                     if let Some(x) = &r.step {
                         let step = self.expr(b, x)?;
                         self.unify(m, &**x, INT, step.ty)?;
@@ -363,37 +366,7 @@ impl<'a> Compiler<'a> {
                                     let Some(spec) = Spec::parse(&text) else {
                                         return Err(self.err(m, e, "SyntaxError", format!("the format `{text}` is not supported")));
                                     };
-                                    let kind = self.kind(b, e, v.ty)?;
-                                    let number = matches!(kind, K::Int | K::Float | K::Bool | K::Var);
-                                    if !number && (spec.places.is_some() || spec.comma || spec.sign || spec.align == b'=') {
-                                        return Err(self.err(m, e, "ValueError", format!("the format `{text}` needs a number")));
-                                    }
-                                    let text = match spec.places {
-                                        Some(places) => {
-                                            let v = match kind {
-                                                K::Var => val("0", FLOAT),
-                                                _ => self.coerce(b, e, v, FLOAT)?,
-                                            };
-                                            self.value(b, STR, format!("py_fixed({}, {places}, {place})", v.c))
-                                        }
-                                        // With a format, True and False are shown as 1 and 0.
-                                        None if kind == K::Bool => {
-                                            let v = self.value(b, INT, v.c);
-                                            self.to_str(b, e, v)?
-                                        }
-                                        None => self.to_str(b, e, v)?,
-                                    };
-                                    let align = match spec.align {
-                                        0 if number => b'>',
-                                        0 => b'<',
-                                        a => a,
-                                    };
-                                    if spec.width == 0 && !spec.comma && !spec.sign {
-                                        text
-                                    } else {
-                                        let flags = spec.comma as u8 | (spec.sign as u8) << 1;
-                                        self.value(b, STR, format!("py_format({}, {}, {}, {align}, {flags}, {place})", text.c, spec.width, spec.fill))
-                                    }
+                                    self.formatted(b, e, v, &spec, &text)?
                                 }
                             }
                         }
@@ -401,15 +374,202 @@ impl<'a> Compiler<'a> {
                     };
                     pieces.push(piece.c);
                 }
-                match pieces.len() {
-                    0 => self.string(b, e, ""),
-                    1 => Ok(val(pieces.remove(0), STR)),
-                    n => Ok(self.value(b, STR, format!("py_cat((const Str *const[]){{{}}}, {n}, {place})", pieces.join(", ")))),
-                }
+                self.joined(b, e, pieces)
             }
             Expr::Call(c) => self.call(b, e, c),
             _ => Err(self.err(m, e, "SyntaxError", "this expression is not supported yet")),
         }
+    }
+
+    /// The `x` of `type(x)`, unless the program has a `type` of its own.
+    fn type_of<'e>(&self, b: &Body, e: &'e Expr) -> Option<&'e Expr> {
+        let Expr::Call(c) = e else { return None };
+        let own = b.local_names.contains("type") || self.names[b.m].contains_key("type") || self.globals.contains_key(&(b.m, "type".to_string()));
+        (dotted(&c.func).as_deref() == Some("type") && c.args.len() == 1 && c.keywords.is_empty() && !own).then(|| &c.args[0])
+    }
+
+    /// Where a slice starts and stops.
+    pub(super) fn slice_ends(&mut self, b: &mut Body, r: &ast::ExprSlice) -> Result<[String; 2]> {
+        let mut ends = ["0".to_string(), "9223372036854775807LL".to_string()];
+        for (n, x) in [&r.lower, &r.upper].into_iter().enumerate() {
+            if let Some(x) = x {
+                let i = self.expr(b, x)?;
+                self.unify(b.m, &**x, INT, i.ty)?;
+                ends[n] = i.c;
+            }
+        }
+        Ok(ends)
+    }
+
+    fn joined(&mut self, b: &mut Body, e: &Expr, mut pieces: Vec<String>) -> Result<Val> {
+        let place = self.place(b.m, e);
+        match pieces.len() {
+            0 => self.string(b, e, ""),
+            1 => Ok(val(pieces.remove(0), STR)),
+            n => Ok(self.value(b, STR, format!("py_cat((const Str *const[]){{{}}}, {n}, {place})", pieces.join(", ")))),
+        }
+    }
+
+    /// One value as text, the way a format spec (written `text`) asks.
+    fn formatted(&mut self, b: &mut Body, e: &Expr, v: Val, spec: &Spec, text: &str) -> Result<Val> {
+        let (m, place) = (b.m, self.place(b.m, e));
+        let kind = self.kind(b, e, v.ty)?;
+        let number = matches!(kind, K::Int | K::Float | K::Bool | K::Var);
+        if !number && (spec.places.is_some() || spec.kind != 0 || spec.comma || spec.sign || spec.align == b'=') {
+            return Err(self.err(m, e, "ValueError", format!("the format `{text}` needs a number")));
+        }
+        let text = match spec.places {
+            Some(places) => {
+                let mut v = match kind {
+                    K::Var => val("0", FLOAT),
+                    _ => self.coerce(b, e, v, FLOAT)?,
+                };
+                if spec.kind == b'%' {
+                    v = self.value(b, FLOAT, format!("{} * 100", v.c));
+                }
+                let mut out = self.value(b, STR, format!("py_fixed({}, {places}, {place})", v.c));
+                if spec.kind == b'%' {
+                    let sign = self.string(b, e, "%")?;
+                    out = self.value(b, STR, format!("py_concat({}, {}, {place})", out.c, sign.c));
+                }
+                out
+            }
+            None if spec.kind != 0 => {
+                if kind == K::Float {
+                    return Err(self.err(m, e, "ValueError", format!("the format `{text}` needs a whole number")));
+                }
+                let v = self.coerce(b, e, v, INT)?;
+                let base = match spec.kind {
+                    b'b' => 2,
+                    b'o' => 8,
+                    _ => 16,
+                };
+                let out = self.value(b, STR, format!("py_radix({}, {base}, 0, {place})", v.c));
+                if spec.kind == b'X' { self.value(b, STR, format!("py_upper({}, {place})", out.c)) } else { out }
+            }
+            // With a format, True and False are shown as 1 and 0.
+            None if kind == K::Bool => {
+                let v = self.value(b, INT, v.c);
+                self.to_str(b, e, v)?
+            }
+            None => self.to_str(b, e, v)?,
+        };
+        let align = match spec.align {
+            0 if number => b'>',
+            0 => b'<',
+            a => a,
+        };
+        if spec.width == 0 && !spec.comma && !spec.sign {
+            return Ok(text);
+        }
+        let flags = spec.comma as u8 | (spec.sign as u8) << 1;
+        Ok(self.value(b, STR, format!("py_format({}, {}, {}, {align}, {flags}, {place})", text.c, spec.width, spec.fill)))
+    }
+
+    /// `"..." % values`, with the text written in place.
+    fn percent(&mut self, b: &mut Body, e: &Expr, format: &str, right: &Expr) -> Result<Val> {
+        let (m, place) = (b.m, self.place(b.m, e));
+        let values: Vec<Val> = match right {
+            Expr::Tuple(t) => t.elts.iter().map(|x| self.raw(b, x)).collect::<Result<_>>()?,
+            _ => {
+                let v = self.raw(b, right)?;
+                match self.t.kind(v.ty) {
+                    K::Tuple(i) => {
+                        let items = self.t.tuples[i].clone();
+                        items.into_iter().enumerate().map(|(n, ty)| {
+                            let raw = self.unslot(&format!("({})->items[{n}]", v.c), ty);
+                            self.value(b, ty, raw)
+                        }).collect()
+                    }
+                    _ => vec![v],
+                }
+            }
+        };
+        let count = values.len();
+        let mut values = values.into_iter();
+        let (mut pieces, mut plain, mut used) = (Vec::new(), String::new(), 0);
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                plain.push(c);
+                continue;
+            }
+            if chars.next_if_eq(&'%').is_some() {
+                plain.push('%');
+                continue;
+            }
+            let (mut left, mut zero, mut sign, mut seen) = (false, false, false, String::from("%"));
+            while let Some(f) = chars.next_if(|c| matches!(c, '-' | '0' | '+')) {
+                seen.push(f);
+                match f {
+                    '-' => left = true,
+                    '0' => zero = true,
+                    _ => sign = true,
+                }
+            }
+            let mut digits = |chars: &mut std::iter::Peekable<std::str::Chars>, seen: &mut String| {
+                let mut n: Option<u32> = None;
+                while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                    seen.push(d);
+                    n = Some(n.unwrap_or(0).saturating_mul(10).saturating_add(d as u32 - '0' as u32));
+                }
+                n
+            };
+            let width = digits(&mut chars, &mut seen).unwrap_or(0);
+            let places = chars.next_if_eq(&'.').map(|_| {
+                seen.push('.');
+                digits(&mut chars, &mut seen).unwrap_or(0)
+            });
+            let c = chars.next().unwrap_or(' ');
+            seen.push(c);
+            let bad = |s: &Self| s.err(m, e, "ValueError", format!("the format `{seen}` is not supported"));
+            if !"disrfxXo".contains(c) || width > 1000 || places.is_some_and(|p| p > 15 || c != 'f') {
+                return Err(bad(self));
+            }
+            let Some(mut v) = values.next() else {
+                return Err(self.err(m, e, "TypeError", "not enough arguments for format string"));
+            };
+            used += 1;
+            if !plain.is_empty() {
+                pieces.push(self.string(b, e, &plain)?.c);
+                plain.clear();
+            }
+            let number = !matches!(c, 's' | 'r');
+            if number {
+                v = self.unwrap(b, e, v);
+            }
+            let kind = self.kind(b, e, v.ty)?;
+            match c {
+                'r' => {
+                    let d = self.desc(v.ty);
+                    let slot = self.slot(&v);
+                    v = self.value(b, STR, format!("py_show({slot}, &{d}, {place})"));
+                }
+                's' => v = self.to_str(b, e, v)?,
+                _ if !matches!(kind, K::Int | K::Float | K::Bool | K::Var) => {
+                    return Err(self.err(m, e, "TypeError", format!("`%{c}` needs a number, not {}", self.t.name(v.ty))));
+                }
+                'd' | 'i' if kind == K::Float => v = self.value(b, INT, format!("py_int_float({}, {place})", v.c)),
+                _ => {}
+            }
+            let spec = Spec {
+                fill: if zero && number && !left { b'0' } else { b' ' },
+                align: if left { b'<' } else if zero && number { b'=' } else { b'>' },
+                sign: sign && number,
+                width,
+                comma: false,
+                places: (c == 'f').then(|| places.unwrap_or(6) as u8),
+                kind: if matches!(c, 'x' | 'X' | 'o') { c as u8 } else { 0 },
+            };
+            pieces.push(self.formatted(b, e, v, &spec, &seen)?.c);
+        }
+        if used != count {
+            return Err(self.err(m, e, "TypeError", "not all arguments converted during string formatting"));
+        }
+        if !plain.is_empty() {
+            pieces.push(self.string(b, e, &plain)?.c);
+        }
+        self.joined(b, e, pieces)
     }
 
     fn list_comp(&mut self, b: &mut Body, e: &Expr, key: String, generators: &[ast::Comprehension], elt: &Expr, set: bool) -> Result<Val> {

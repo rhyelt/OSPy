@@ -18,6 +18,7 @@ struct Desc {
     const Str *(*str)(void *);/* class __str__ */
     const Desc *const *items; /* tuple element types */
     int n;
+    const Str *(*repr)(void *);/* class __repr__ */
 };
 enum { D_INT, D_FLOAT, D_BOOL, D_STR, D_LIST, D_DICT, D_OBJ, D_NONE, D_TUPLE, D_SET, D_FUNC, D_OPT };
 /* A function value: its code, then the variables it captured. */
@@ -87,6 +88,7 @@ const Str *py_slice_step(const Str *a, i64 lo, i64 hi, i64 step, int given, cons
 List *py_list_step(const List *l, i64 lo, i64 hi, i64 step, int given, const char *file, int line);
 int py_str_cmp(const Str *a, const Str *b);
 i64 py_find(const Str *hay, const Str *needle);
+i64 py_rfind(const Str *hay, const Str *needle);
 i64 py_count(const Str *hay, const Str *needle);
 _Bool py_startswith(const Str *a, const Str *b);
 _Bool py_endswith(const Str *a, const Str *b);
@@ -96,6 +98,7 @@ const Str *py_upper(const Str *a, const char *file, int line);
 const Str *py_lower(const Str *a, const char *file, int line);
 const Str *py_strip(const Str *a, int sides, const char *file, int line);
 const Str *py_replace(const Str *a, const Str *old, const Str *neu, const char *file, int line);
+const Str *py_replace_some(const Str *a, const Str *old, const Str *neu, i64 most, const char *file, int line);
 List *py_split(const Str *a, const Str *sep, const char *file, int line);
 const Str *py_join(const Str *sep, const List *l, const char *file, int line);
 
@@ -107,7 +110,11 @@ const Str *py_str_float(double v, const char *file, int line);
 const Str *py_fixed(double v, int places, const char *file, int line);
 i64 py_int_str(const Str *s, const char *file, int line);
 i64 py_int_base(const Str *s, i64 base, const char *file, int line);
-const Str *py_radix(i64 v, int base, const char *file, int line);
+const Str *py_radix(i64 v, int base, int prefix, const char *file, int line);
+const Str *py_quoted(const Str *s, const char *file, int line);
+const Str *py_show(u64 v, const Desc *d, const char *file, int line);
+const Str *py_type(u64 v, const Desc *d, int full, const char *file, int line);
+void py_list_put(List *l, i64 lo, i64 hi, i64 step, int given, const List *from, const char *file, int line);
 double py_float_str(const Str *s, const char *file, int line);
 i64 py_int_float(double v, const char *file, int line);
 i64 py_round(double v, const char *file, int line);
@@ -271,7 +278,7 @@ static inline u64 py_get(const List *l, i64 i, const char *file, int line) {
 static inline i64 py_add(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_add_overflow(a, b, &r)) OVERFLOW; return r; }
 static inline i64 py_sub(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_sub_overflow(a, b, &r)) OVERFLOW; return r; }
 static inline i64 py_mul(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_mul_overflow(a, b, &r)) OVERFLOW; return r; }
-#define PY_ZERO py_fail("ZeroDivisionError", "division or modulo by zero", file, line)
+#define PY_ZERO py_fail("ZeroDivisionError", "division by zero", file, line)
 static inline i64 py_div(i64 a, i64 b, const char *file, int line) {
     if (!b) PY_ZERO;
     if (b == -1) return py_sub(0, a, file, line);

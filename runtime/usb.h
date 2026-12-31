@@ -19,6 +19,7 @@ typedef struct { u8 number, toggle; u16 packet; } Endpoint; /* number has 0x80 f
 struct Controller;
 typedef struct Device {
     int used;
+    u32 id;                 /* never given twice: a drive plugged in again is another */
     struct Controller *host;
     int speed, address;     /* the controller's name for it: an address, or xHCI's slot */
     int port, depth;        /* the root port, and how many hubs deep */
@@ -72,9 +73,10 @@ void oldusb_start(void);
 void usb_init(void);
 void usb_poll(void);
 int usb_drives(void);
+u32 usb_id(int n);           /* the n-th drive's, for the calls below */
 u64 usb_sectors(int n);
-int usb_transfer(int n, u64 lba, u32 count, void *data, int writing);
-void usb_flush(int n);
+int usb_transfer(u32 id, u64 lba, u32 count, void *data, int writing);
+void usb_flush(u32 id);
 const char *usb_describe(int i, int *kind);
 extern int usb_generation; /* changes when something is plugged in or out */
 extern int usb_off;        /* asked for at boot: the controllers stay the firmware's */

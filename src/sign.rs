@@ -55,9 +55,14 @@ impl Volume {
     fn at(&self, cluster: u32) -> usize {
         self.data + (cluster as usize - 2) * self.cluster
     }
+    /// How many clusters there are, counting only those the image holds.
+    fn clusters(&self) -> u32 {
+        ((self.image.len() - self.data) / self.cluster).min(self.each * 128 - 2) as u32
+    }
     fn chain(&self, mut c: u32) -> Vec<u32> {
+        let last = self.clusters() + 2;
         let mut out = Vec::new();
-        while (2..0x0FFF_FFF0).contains(&c) && out.len() < self.each * 128 {
+        while (2..last).contains(&c) && out.len() < last as usize {
             out.push(c);
             c = self.get(self.table + c as usize * 4) & 0x0FFF_FFFF;
         }
@@ -91,8 +96,7 @@ impl Volume {
         data.extend_from_slice(&entry[22..26]);
         let record = [crc.to_le_bytes(), crc32(&data).to_le_bytes()].concat();
         if length + 8 > chain.len() * self.cluster {
-            let clusters = ((self.image.len() - self.data) / self.cluster).min(self.each * 128 - 2) as u32;
-            let Some(free) = (2..clusters + 2).find(|&c| self.get(self.table + c as usize * 4) & 0x0FFF_FFFF == 0) else { return };
+            let Some(free) = (2..self.clusters() + 2).find(|&c| self.get(self.table + c as usize * 4) & 0x0FFF_FFFF == 0) else { return };
             self.link(*chain.last().unwrap(), free);
             self.link(free, 0x0FFF_FFFF);
             chain.push(free);
@@ -113,6 +117,9 @@ impl Volume {
 /// build's own, made by mtools.
 pub fn sign(path: &Path, start: usize, wanted: &HashSet<(u32, u32)>) -> io::Result<()> {
     let image = fs::read(path)?;
+    if image.len() < start + 512 {
+        return Ok(());
+    }
     let b = &image[start..start + 512];
     let word = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
     let long = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
@@ -121,9 +128,17 @@ pub fn sign(path: &Path, start: usize, wanted: &HashSet<(u32, u32)>) -> io::Resu
         return Ok(());
     }
     let (cluster, table, copies, each) = (b[13] as usize * 512, start + word(14) * 512, b[16] as usize, long(36) as usize);
+    if !(1..=2).contains(&copies) || each == 0 || table.saturating_add(copies.saturating_mul(each).saturating_mul(512)) >= image.len() {
+        return Ok(());
+    }
     let mut folders = vec![long(44)];
+    // A damaged disk can hold a folder inside itself.
+    let mut seen = HashSet::new();
     let mut volume = Volume { data: table + copies * each * 512, image, start, dirty: BTreeSet::new(), cluster, table, copies, each };
     while let Some(folder) = folders.pop() {
+        if !seen.insert(folder) {
+            continue;
+        }
         'folder: for c in volume.chain(folder) {
             for i in 0..volume.cluster / 32 {
                 let at = volume.at(c) + i * 32;

@@ -26,6 +26,7 @@ pub(super) fn children(e: &Expr, go: &mut dyn FnMut(&Expr)) {
             c.keywords.iter().for_each(|k| go(&k.value));
         }
         Expr::Attribute(a) => go(&a.value),
+        Expr::Starred(s) => go(&s.value),
         Expr::Subscript(s) => {
             go(&s.value);
             go(&s.slice);
@@ -158,8 +159,14 @@ pub(super) fn walk(body: &[Stmt], f: &mut dyn FnMut(&Stmt)) {
                 walk(&i.body, f);
                 walk(&i.orelse, f);
             }
-            Stmt::While(w) => walk(&w.body, f),
-            Stmt::For(x) => walk(&x.body, f),
+            Stmt::While(w) => {
+                walk(&w.body, f);
+                walk(&w.orelse, f);
+            }
+            Stmt::For(x) => {
+                walk(&x.body, f);
+                walk(&x.orelse, f);
+            }
             Stmt::With(w) => walk(&w.body, f),
             Stmt::Try(t) => {
                 walk(&t.body, f);
@@ -181,6 +188,8 @@ pub(super) fn target_names(e: &Expr, out: &mut HashSet<String>) {
             out.insert(n.id.to_string());
         }
         Expr::Tuple(t) => t.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::List(t) => t.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::Starred(s) => target_names(&s.value, out),
         _ => {}
     }
 }

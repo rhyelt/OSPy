@@ -33,10 +33,16 @@ static int control(Device *d, u8 kind, u8 request, u16 value, u16 index, void *d
 }
 
 /* ----- attaching and removing ----- */
+static u8 held;            /* the key being held, for repeating it */
 static void forget(Device *d) {
     for (int i = 0; i < DEVICES; i++)
         if (devices[i].used && devices[i].parent == d) forget(&devices[i]);
     d->host->ops->forget(d);
+    if (d->kind == USB_KEYBOARD) {
+        held = 0;
+        if (d->last[0] & 0x22) kbd_scancode(0xAA); /* shift */
+    }
+    if (d->kind == USB_MOUSE && usb_mouse) usb_mouse(0, 0, 0);
     d->used = 0;
     usb_generation++;
 }
@@ -140,6 +146,8 @@ static void attach(Controller *host, int port, int speed, Device *parent, int pa
     Device *d = &devices[i];
     memset(d, 0, sizeof *d);
     d->used = 1;
+    static u32 attached;
+    d->id = ++attached;
     d->host = host; d->port = port; d->speed = speed;
     d->parent = parent; d->parent_port = parent_port;
     d->memory = device_memory[i];
@@ -252,7 +260,6 @@ static const u8 codes[] = {
     0x57, 0x58, 0, 0, 0, 0x80 | 0x52, 0x80 | 0x47, 0x80 | 0x49, 0x80 | 0x53, 0x80 | 0x4F, 0x80 | 0x51,
     0x80 | 0x4D, 0x80 | 0x4B, 0x80 | 0x50, 0x80 | 0x48, 0, 0x80 | 0x35, 0x37, 0x4A, 0x4E, 0x80 | 0x1C,
     0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49, 0x52, 0x53};
-static u8 held;            /* the key being held, for repeating it */
 static u64 repeat_at;
 
 static void press(u8 usage) {
@@ -341,17 +348,23 @@ static Device *drive(int n) {
         if (devices[i].used && devices[i].kind == USB_STORAGE && devices[i].sectors && !n--) return &devices[i];
     return 0;
 }
+u32 usb_id(int n) { return drive(n) ? drive(n)->id : 0; }
 u64 usb_sectors(int n) { return drive(n) ? drive(n)->sectors : 0; }
+static Device *drive_with(u32 id) {
+    for (int i = 0; i < DEVICES; i++)
+        if (devices[i].used && devices[i].id == id && devices[i].sectors) return &devices[i];
+    return 0;
+}
 /* At most 128 sectors, in a buffer that does not cross a 64 KiB boundary. */
-int usb_transfer(int n, u64 lba, u32 count, void *data, int writing) {
-    Device *d = drive(n);
+int usb_transfer(u32 id, u64 lba, u32 count, void *data, int writing) {
+    Device *d = drive_with(id);
     if (!d || lba + count > 0xFFFFFFFFULL) return 0;
     u8 cdb[10] = {writing ? 0x2A : 0x28, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, count >> 8, count, 0};
     return scsi(d, cdb, 10, data, count * 512, writing) || scsi(d, cdb, 10, data, count * 512, writing);
 }
-void usb_flush(int n) {
+void usb_flush(u32 id) {
     static const u8 synchronize[10] = {0x35};
-    Device *d = drive(n);
+    Device *d = drive_with(id);
     if (d) scsi(d, synchronize, 10, 0, 0, 0);
 }
 

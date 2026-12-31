@@ -41,7 +41,7 @@ Types are inferred; a variable or parameter keeps one type. Memory is garbage co
 See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 
 ## Limits
-- No `**kwargs` or decorators on methods. `*args` is a list, and a function that has it is called directly, not through a variable.
+- No `**kwargs` or decorators on methods. The only special methods are `__init__`, `__str__` and `__repr__`. `*args` is a list, and a function that has it is called directly, not through a variable.
 - A function inside a function takes plain parameters only. A generator cannot `return` a value or receive one with `send()`.
 - `map()`, `filter()`, `zip()`, `enumerate()` and generator expressions are lazy when assigned to a name or returned; written straight into another call they are built as lists. `dict.items()` is a list, not a view.
 - A `lambda` made inside a comprehension keeps that round's value.

@@ -255,6 +255,30 @@ impl<'a> Compiler<'a> {
                     _ => return Err(self.err(m, target, "TypeError", "cannot set attributes on this")),
                 }
             }
+            Expr::Subscript(s) if s.slice.is_slice_expr() => {
+                let Expr::Slice(r) = &*s.slice else { unreachable!() };
+                let c = self.expr(b, &s.value)?;
+                let place = self.place(m, target);
+                let [lo, hi] = self.slice_ends(b, r)?;
+                let step = match &r.step {
+                    Some(x) => {
+                        let step = self.expr(b, x)?;
+                        self.unify(m, &**x, INT, step.ty)?;
+                        step.c
+                    }
+                    None => "1".into(),
+                };
+                let given = r.lower.is_some() as u8 | (r.upper.is_some() as u8) << 1;
+                match self.kind(b, target, c.ty)? {
+                    K::List(_) => {
+                        let from = self.collect(b, target, v)?;
+                        let from = self.coerce(b, target, from, c.ty)?;
+                        b.line(format!("py_list_put({}, {lo}, {hi}, {step}, {given}, {}, {place});", c.c, from.c));
+                    }
+                    K::Var => {}
+                    _ => return Err(self.err(m, target, "TypeError", "only a list slice can be assigned to")),
+                }
+            }
             Expr::Subscript(s) => {
                 let c = self.expr(b, &s.value)?;
                 let i = self.expr(b, &s.slice)?;
@@ -281,6 +305,7 @@ impl<'a> Compiler<'a> {
                 let tuple = Expr::Tuple(ast::ExprTuple { range: l.range, elts: l.elts.clone(), ctx: l.ctx });
                 return self.assign(b, &tuple, v);
             }
+            Expr::Tuple(t) if t.elts.iter().any(|x| x.is_starred_expr()) => self.assign_star(b, target, &t.elts, v)?,
             Expr::Tuple(t) => {
                 let place = self.place(m, target);
                 let items: Vec<Ty> = match self.kind(b, target, v.ty)? {
@@ -306,6 +331,62 @@ impl<'a> Compiler<'a> {
                 }
             }
             _ => return Err(self.err(m, target, "SyntaxError", "this kind of assignment is not supported yet")),
+        }
+        Ok(())
+    }
+
+    /// `a, *b, c = v`: the starred name takes a list of what the others leave.
+    fn assign_star(&mut self, b: &mut Body, target: &Expr, names: &[Expr], v: Val) -> Result<()> {
+        let (m, place) = (b.m, self.place(b.m, target));
+        let star = names.iter().position(|x| x.is_starred_expr()).unwrap_or(0);
+        if names.iter().filter(|x| x.is_starred_expr()).count() > 1 {
+            return Err(self.err(m, target, "SyntaxError", "only one starred name is allowed"));
+        }
+        let Expr::Starred(rest) = &names[star] else { unreachable!() };
+        let after = names.len() - star - 1;
+        if let K::Tuple(i) = self.kind(b, target, v.ty)? {
+            let items = self.t.tuples[i].clone();
+            if items.len() < star + after {
+                return Err(self.err(m, target, "ValueError", "not enough values to unpack"));
+            }
+            let values: Vec<Val> = items.iter().enumerate().map(|(n, ty)| {
+                let raw = self.unslot(&format!("({})->items[{n}]", v.c), *ty);
+                self.value(b, *ty, raw)
+            }).collect();
+            let key = self.scoped(b, target, "star");
+            let (list, elem) = self.new_list(b, target, key, false);
+            for value in &values[star..values.len() - after] {
+                self.push(b, target, target, &list.c, value.clone(), elem, false)?;
+            }
+            for (n, value) in values[..star].iter().enumerate() {
+                self.assign(b, &names[n], value.clone())?;
+            }
+            self.assign(b, &rest.value, list)?;
+            for n in 0..after {
+                self.assign(b, &names[star + 1 + n], values[values.len() - after + n].clone())?;
+            }
+            return Ok(());
+        }
+        let list = self.collect(b, target, v)?;
+        let elem = match self.kind(b, target, list.ty)? {
+            K::List(e) => e,
+            _ => return Ok(()),
+        };
+        b.line(format!("if (({})->len < {}) py_fail(\"ValueError\", \"not enough values to unpack\", {place});", list.c, star + after));
+        let len = self.value(b, INT, format!("({})->len", list.c));
+        let middle = self.value(b, list.ty, format!("py_list_slice({}, {star}, {} - {after}, {place})", list.c, len.c));
+        for (n, name) in names.iter().enumerate() {
+            let value = if n == star {
+                self.assign(b, &rest.value, middle.clone())?;
+                continue;
+            } else if n < star {
+                format!("({})->items[{n}]", list.c)
+            } else {
+                format!("({})->items[{} - {}]", list.c, len.c, names.len() - n)
+            };
+            let raw = self.unslot(&value, elem);
+            let value = self.value(b, elem, raw);
+            self.assign(b, name, value)?;
         }
         Ok(())
     }

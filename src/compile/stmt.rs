@@ -30,6 +30,22 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// The body of a loop already started, then its `else`, which `break` jumps over.
+    fn loop_rest(&mut self, b: &mut Body, body: &[Stmt], orelse: &[Stmt]) -> Result<()> {
+        let after = (!orelse.is_empty()).then(|| format!("e{}", b.temp()));
+        b.breaks.push(after.clone());
+        b.loops += 1;
+        self.stmts(b, body)?;
+        b.loops -= 1;
+        b.breaks.pop();
+        b.line("}".into());
+        if let Some(after) = after {
+            self.stmts(b, orelse)?;
+            b.line(format!("{after}:;"));
+        }
+        Ok(())
+    }
+
     pub(super) fn stmt(&mut self, b: &mut Body, s: &Stmt) -> Result<()> {
         let m = b.m;
         match s {
@@ -66,7 +82,7 @@ impl<'a> Compiler<'a> {
                     b.line(format!("(void)({});", v.c));
                 }
             }
-            Stmt::Assign(a) if matches!((&a.targets[..], &*a.value), ([Expr::Tuple(_)], Expr::Tuple(_))) => {
+            Stmt::Assign(a) if matches!((&a.targets[..], &*a.value), ([Expr::Tuple(t)], Expr::Tuple(_)) if !t.elts.iter().any(|x| x.is_starred_expr())) => {
                 let (Expr::Tuple(to), Expr::Tuple(from)) = (&a.targets[0], &*a.value) else { unreachable!() };
                 if to.elts.len() != from.elts.len() {
                     return Err(self.err(m, s, "ValueError", "both sides need the same number of values"));
@@ -127,27 +143,15 @@ impl<'a> Compiler<'a> {
                 b.line("}".into());
             }
             Stmt::While(w) => {
-                if !w.orelse.is_empty() {
-                    return Err(self.err(m, s, "SyntaxError", "`else` on loops is not supported"));
-                }
                 b.line("for (;;) {".into());
                 let t = self.condition(b, &w.test)?;
                 b.line(format!("if (!{t}) break;"));
-                b.loops += 1;
-                self.stmts(b, &w.body)?;
-                b.loops -= 1;
-                b.line("}".into());
+                self.loop_rest(b, &w.body, &w.orelse)?;
             }
             Stmt::For(f) => {
-                if !f.orelse.is_empty() {
-                    return Err(self.err(m, s, "SyntaxError", "`else` on loops is not supported"));
-                }
                 let items = self.open_loop(b, &f.iter)?;
                 self.assign_loop(b, &f.target, items)?;
-                b.loops += 1;
-                self.stmts(b, &f.body)?;
-                b.loops -= 1;
-                b.line("}".into());
+                self.loop_rest(b, &f.body, &f.orelse)?;
             }
             Stmt::Break(_) | Stmt::Continue(_) => {
                 if b.loops == 0 {
@@ -155,7 +159,11 @@ impl<'a> Compiler<'a> {
                 }
                 let loops = b.loops;
                 self.leave_tries(b, loops)?;
-                b.line(if matches!(s, Stmt::Break(_)) { "break;" } else { "continue;" }.into());
+                b.line(match (s, b.breaks.last()) {
+                    (Stmt::Break(_), Some(Some(after))) => format!("goto {after};"),
+                    (Stmt::Break(_), _) => "break;".into(),
+                    _ => "continue;".into(),
+                });
             }
             Stmt::Return(r) => {
                 let Some(func) = &b.func else {

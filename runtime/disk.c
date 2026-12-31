@@ -215,7 +215,7 @@ int disk_count(void) {
     if (generation != usb_generation) {
         generation = usb_generation;
         disk_total = inside;
-        for (int n = 0; n < drives && disk_total < MAX_DISKS; n++) disks[disk_total++] = (Disk){-1, n + 1, usb_sectors(n)};
+        for (int n = 0; n < drives && disk_total < MAX_DISKS; n++) disks[disk_total++] = (Disk){-1, usb_id(n), usb_sectors(n)};
     }
     return disk_total;
 }
@@ -227,15 +227,16 @@ static int disk_part(int d, u64 lba, u32 count, u8 *data, int writing) {
     if (writing) memcpy(bounce, data, bytes);
     int port = disks[d].port;
     int ok = 0;
-    if (disks[d].usb) ok = usb_transfer(disks[d].usb - 1, lba, count, bounce, writing);
+    if (disks[d].usb) ok = usb_transfer(disks[d].usb, lba, count, bounce, writing);
 #ifdef PC
     else ok = port < 0 ? ide_io(lba, count, writing) : ahci_command(port, writing ? 0x35 : 0x25, lba, count, bytes, writing, 0);
 #endif
     if (ok && !writing) memcpy(data, bounce, bytes);
     return ok;
 }
+u32 disk_id(int d) { return d < disk_count() ? disks[d].usb : ~0u; }
 int disk_io(int d, u64 lba, u32 count, void *data, int writing) {
-    if (d >= disk_count() || lba > disks[d].sectors || count > disks[d].sectors - lba) return 0;
+    if (d >= disk_total || lba > disks[d].sectors || count > disks[d].sectors - lba) return 0;
     for (u8 *at = data; count;) {
         u32 n = count < 128 ? count : 128;
         if (!disk_part(d, lba, n, at, writing)) return 0;
@@ -245,7 +246,7 @@ int disk_io(int d, u64 lba, u32 count, void *data, int writing) {
 }
 void disk_flush(int d) {
     if (d >= disk_count()) return;
-    if (disks[d].usb) usb_flush(disks[d].usb - 1);
+    if (disks[d].usb) usb_flush(disks[d].usb);
 #ifdef PC
     else if (disks[d].port >= 0) ahci_command(disks[d].port, 0xEA, 0, 0, 0, 0, 0);
     else { outb(0x1F6, 0xE0); outb(0x1F7, 0xE7); wait_ide(0x1F0, 0); }

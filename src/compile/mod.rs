@@ -138,6 +138,8 @@ struct Body {
     handling: Vec<String>,
     tmp: usize,
     loops: usize,
+    /// For each loop being written: where `break` goes when it has an `else`.
+    breaks: Vec<Option<String>>,
     /// What `return` gives back.
     ret: Ty,
     /// Locals that inner functions use: each lives in a small block both can reach.
@@ -365,6 +367,7 @@ impl<'a> Compiler<'a> {
     /// The runtime description of a type, used to print and compare values.
     pub(super) fn desc(&mut self, ty: Ty) -> String {
         let (mut a, mut b, mut name, mut to_str, mut items) = (None, None, None, None, Vec::new());
+        let mut to_repr = None;
         let (kind, id) = match self.t.kind(ty) {
             K::Float => ("D_FLOAT", "d_FLOAT".to_string()),
             K::Bool => ("D_BOOL", "d_BOOL".into()),
@@ -400,7 +403,8 @@ impl<'a> Compiler<'a> {
                 ("D_TUPLE", format!("d_T{}_{}", items.len(), items.concat()))
             }
             K::Class(c) => {
-                to_str = self.find_method(c, "__str__");
+                to_repr = self.find_method(c, "__repr__");
+                to_str = self.find_method(c, "__str__").or_else(|| to_repr.clone());
                 name = Some(self.classes[c].name.clone());
                 ("D_OBJ", format!("d_c{c}"))
             }
@@ -410,13 +414,14 @@ impl<'a> Compiler<'a> {
             let r = |x: &Option<String>| x.as_ref().map_or("0".into(), |v| format!("&{v}"));
             let cast = to_str.map_or("0".into(), |f| format!("(const Str *(*)(void *)){f}"));
             let name = name.map_or("0".into(), |n| c_string(&n));
+            let show = to_repr.map_or("0".into(), |f| format!("(const Str *(*)(void *)){f}"));
             let (list, count) = if items.is_empty() {
                 (String::new(), "0, 0".to_string())
             } else {
                 let refs: Vec<String> = items.iter().map(|d| format!("&{d}")).collect();
                 (format!("static const Desc *const items_{id}[] = {{{}}};\n", refs.join(", ")), format!("items_{id}, {}", items.len()))
             };
-            let body = format!("{list}const Desc {id} = {{{kind}, {}, {}, {name}, {cast}, {count}}};\n", r(&a), r(&b));
+            let body = format!("{list}const Desc {id} = {{{kind}, {}, {}, {name}, {cast}, {count}, {show}}};\n", r(&a), r(&b));
             self.descs.insert(id.clone(), body);
         }
         id
@@ -631,6 +636,7 @@ impl Body {
             handling: Vec::new(),
             tmp: 0,
             loops: 0,
+            breaks: Vec::new(),
             ret: NONE,
             cells: BTreeSet::new(),
             captured: Vec::new(),

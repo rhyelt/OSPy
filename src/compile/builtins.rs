@@ -105,10 +105,10 @@ impl<'a> Compiler<'a> {
             return Ok(self.value(b, BOOL, tests.join(" || ")));
         }
 
-        let args = if matches!(name, "str" | "bool") { self.raw_args(b, c)? } else { self.args(b, c)? };
+        let args = if matches!(name, "str" | "bool" | "repr" | "type") { self.raw_args(b, c)? } else { self.args(b, c)? };
         let (lo, hi) = match name {
             "divmod" | "pow" => (2, 2),
-            "any" | "all" | "reversed" | "hex" | "bin" => (1, 1),
+            "any" | "all" | "reversed" | "hex" | "bin" | "oct" | "repr" | "type" => (1, 1),
             "tuple" => return Err(self.err(m, e, "TypeError", "write a tuple as (a, b); tuple() is not supported")),
             "input" => (0, 1),
             "open" | "round" => (1, 2),
@@ -148,10 +148,20 @@ impl<'a> Compiler<'a> {
                 Ok(item)
             }
             "pow" => self.binop(b, e, ast::Operator::Pow, first, args[1].clone()),
-            "hex" | "bin" => {
+            "hex" | "bin" | "oct" => {
                 let v = self.coerce(b, e, first, INT)?;
-                let base = if name == "hex" { 16 } else { 2 };
-                Ok(self.value(b, STR, format!("py_radix({}, {base}, {place})", v.c)))
+                let base = match name {
+                    "hex" => 16,
+                    "oct" => 8,
+                    _ => 2,
+                };
+                Ok(self.value(b, STR, format!("py_radix({}, {base}, 1, {place})", v.c)))
+            }
+            "repr" | "type" => {
+                let d = self.desc(first.ty);
+                let slot = self.slot(&first);
+                let code = if name == "repr" { format!("py_show({slot}, &{d}, {place})") } else { format!("py_type({slot}, &{d}, 1, {place})") };
+                Ok(self.value(b, STR, code))
             }
             "int" if args.len() == 2 => {
                 self.unify(m, e, STR, first.ty)?;

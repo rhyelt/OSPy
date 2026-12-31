@@ -10,12 +10,14 @@ pub(super) struct Spec {
     pub(super) width: u32,
     pub(super) comma: bool,
     pub(super) places: Option<u8>,
+    /// `x`, `X`, `o`, `b` or `%`; 0 for the value's usual form.
+    pub(super) kind: u8,
 }
 
 impl Spec {
     pub(super) fn parse(text: &str) -> Option<Spec> {
         let mut t = text.as_bytes();
-        let mut spec = Spec { fill: b' ', align: 0, sign: false, width: 0, comma: false, places: None };
+        let mut spec = Spec { fill: b' ', align: 0, sign: false, width: 0, comma: false, places: None, kind: 0 };
         let side = |c: &u8| b"<>^".contains(c);
         if t.len() > 1 && side(&t[1]) && t[0].is_ascii() {
             (spec.fill, spec.align) = (t[0], t[1]);
@@ -39,12 +41,16 @@ impl Spec {
         spec.comma = take(&mut t, b',');
         if take(&mut t, b'.') {
             spec.places = Some(u8::try_from(digits(&mut t)?).ok().filter(|p| *p <= 15)?);
-            if !take(&mut t, b'f') {
-                return None;
-            }
-        } else {
-            take(&mut t, b'd');
         }
+        match t.first() {
+            Some(b'f') => spec.places = spec.places.or(Some(6)),
+            Some(b'%') => (spec.kind, spec.places) = (b'%', spec.places.or(Some(6))),
+            Some(&c @ (b'x' | b'X' | b'o' | b'b')) if spec.places.is_none() && !spec.comma => spec.kind = c,
+            Some(b'd') if spec.places.is_none() => {}
+            None if spec.places.is_none() => return (spec.width <= 1000).then_some(spec),
+            _ => return None,
+        }
+        t = &t[1..];
         (t.is_empty() && spec.width <= 1000).then_some(spec)
     }
 }

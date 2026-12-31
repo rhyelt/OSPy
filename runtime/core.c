@@ -181,6 +181,27 @@ List *py_list_step(const List *l, i64 lo, i64 hi, i64 step, int given, const cha
     for (i64 i = 0; i < n; i++) py_append(r, l->items[lo + i * step], file, line);
     return r;
 }
+/* l[lo:hi:step] = from */
+void py_list_put(List *l, i64 lo, i64 hi, i64 step, int given, const List *from, const char *file, int line) {
+    from = py_list_slice(from, 0, from->len, file, line); /* it may be l itself */
+    if (step != 1) {
+        i64 n = stepped(l->len, &lo, hi, step, given, file, line);
+        if (from->len != n) {
+            const Str *m = py_concat(py_str_new("attempt to assign sequence of size ", 35, file, line), py_str_int(from->len, file, line), file, line);
+            m = py_concat(m, py_str_new(" to extended slice of size ", 27, file, line), file, line);
+            py_fail("ValueError", py_concat(m, py_str_int(n, file, line), file, line)->data, file, line);
+        }
+        for (i64 i = 0; i < n; i++) l->items[lo + i * step] = from->items[i];
+    } else {
+        bounds(l->len, &lo, &hi);
+        const List *tail = py_list_slice(l, hi, l->len, file, line);
+        l->len = lo;
+        for (i64 i = 0; i < from->len; i++) py_append(l, from->items[i], file, line);
+        for (i64 i = 0; i < tail->len; i++) py_append(l, tail->items[i], file, line);
+    }
+    l->index = 0;
+    l->slots = l->indexed = 0;
+}
 int py_str_cmp(const Str *a, const Str *b) {
     for (i64 i = 0; i < a->len && i < b->len; i++)
         if (a->data[i] != b->data[i]) return (u8)a->data[i] < (u8)b->data[i] ? -1 : 1;
@@ -193,6 +214,10 @@ static int at(const Str *hay, i64 i, const Str *needle) {
 }
 i64 py_find(const Str *hay, const Str *needle) {
     for (i64 i = 0; i + needle->len <= hay->len; i++) if (at(hay, i, needle)) return i;
+    return -1;
+}
+i64 py_rfind(const Str *hay, const Str *needle) {
+    for (i64 i = hay->len - needle->len; i >= 0; i--) if (at(hay, i, needle)) return i;
     return -1;
 }
 i64 py_count(const Str *hay, const Str *needle) {
@@ -263,6 +288,16 @@ const Str *py_join(const Str *sep, const List *l, const char *file, int line) {
 const Str *py_replace(const Str *a, const Str *old, const Str *neu, const char *file, int line) {
     if (!old->len) py_fail("ValueError", "replace() needs a non-empty old string", file, line);
     return py_join(neu, py_split(a, old, file, line), file, line);
+}
+/* Only the first `most` of them; a negative number means all. */
+const Str *py_replace_some(const Str *a, const Str *old, const Str *neu, i64 most, const char *file, int line) {
+    if (most < 0 || !old->len) return py_replace(a, old, neu, file, line);
+    i64 end = 0;
+    for (i64 i = 0; most && i + old->len <= a->len;)
+        if (at(a, i, old)) end = i += old->len, most--;
+        else i++;
+    const Str *head = py_replace(py_str_new(a->data, end, file, line), old, neu, file, line);
+    return py_concat(head, py_str_new(a->data + end, a->len - end, file, line), file, line);
 }
 
 /* ----- numbers ----- */
@@ -413,6 +448,12 @@ const Str *py_fixed(double v, int places, const char *file, int line) {
     if (__builtin_signbit(v)) out[--n] = '-';
     return py_str_new(out + n, 64 - n, file, line);
 }
+/* "message: 'text'" */
+static _Noreturn void refuse(const char *message, const Str *s, const char *file, int line) {
+    i64 n = 0; while (message[n]) n++;
+    const Str *m = py_concat(py_str_new(message, n, file, line), py_quoted(s, file, line), file, line);
+    py_fail("ValueError", m->data, file, line);
+}
 i64 py_int_str(const Str *s, const char *file, int line) {
     i64 i = 0, end = s->len, v = 0; int neg = 0, digits = 0;
     while (i < end && space(s->data[i])) i++;
@@ -424,7 +465,7 @@ i64 py_int_str(const Str *s, const char *file, int line) {
         if (__builtin_mul_overflow(v, 10, &v) || __builtin_sub_overflow(v, d, &v))
             py_fail("OverflowError", "number does not fit in 64 bits", file, line);
     }
-    if (!digits) py_fail("ValueError", "invalid literal for int()", file, line);
+    if (!digits) refuse("invalid literal for int() with base 10: ", s, file, line);
     return neg ? v : py_sub(0, v, file, line);
 }
 /* int(text, base), with the 0x, 0o or 0b that the base allows. */
@@ -443,16 +484,22 @@ i64 py_int_base(const Str *s, i64 base, const char *file, int line) {
         if (__builtin_mul_overflow(v, base, &v) || __builtin_sub_overflow(v, d, &v))
             py_fail("OverflowError", "number does not fit in 64 bits", file, line);
     }
-    if (!digits) py_fail("ValueError", "invalid literal for int()", file, line);
+    if (!digits) {
+        const Str *m = py_concat(py_str_new("invalid literal for int() with base ", 36, file, line), py_str_int(base, file, line), file, line);
+        m = py_concat(m, py_str_new(": ", 2, file, line), file, line);
+        refuse(m->data, s, file, line);
+    }
     return neg ? v : py_sub(0, v, file, line);
 }
-/* hex() and bin(). */
-const Str *py_radix(i64 v, int base, const char *file, int line) {
-    char out[68]; int n = sizeof out, shift = base == 16 ? 4 : 1;
+/* hex(), oct(), bin() and the formats like them; `prefix` adds the 0x, 0o or 0b. */
+const Str *py_radix(i64 v, int base, int prefix, const char *file, int line) {
+    char out[68]; int n = sizeof out, shift = base == 16 ? 4 : base == 8 ? 3 : 1;
     u64 u = v < 0 ? 0 - (u64)v : (u64)v;
     do { out[--n] = "0123456789abcdef"[u & (base - 1)]; u >>= shift; } while (u);
-    out[--n] = base == 16 ? 'x' : 'b';
-    out[--n] = '0';
+    if (prefix) {
+        out[--n] = base == 16 ? 'x' : base == 8 ? 'o' : 'b';
+        out[--n] = '0';
+    }
     if (v < 0) out[--n] = '-';
     return py_str_new(out + n, (int)sizeof out - n, file, line);
 }
@@ -461,6 +508,14 @@ double py_float_str(const Str *s, const char *file, int line) {
     const char *p = t->data;
     double v = 0, scale = 1; int neg = 0, digits = 0, e = 0, eneg = 0;
     if (*p == '-' || *p == '+') neg = *p++ == '-';
+    static const char *const words[] = {"inf", "infinity", "nan"}; /* in any mix of cases */
+    for (int w = 0; w < 3; w++) {
+        const char *word = words[w], *q = p;
+        while (*word && (*q | 32) == *word) word++, q++;
+        if (*word || q != t->data + t->len) continue;
+        v = w == 2 ? __builtin_nan("") : __builtin_inf();
+        return neg ? -v : v;
+    }
     for (; *p >= '0' && *p <= '9'; p++, digits++) v = v * 10 + (*p - '0');
     if (*p == '.') for (p++; *p >= '0' && *p <= '9'; p++, digits++) v = v * 10 + (*p - '0'), scale *= 10;
     if (digits && (*p == 'e' || *p == 'E')) {
@@ -468,7 +523,7 @@ double py_float_str(const Str *s, const char *file, int line) {
         if (*p == '-' || *p == '+') eneg = *p++ == '-';
         for (; *p >= '0' && *p <= '9'; p++) if (e < 400) e = e * 10 + (*p - '0');
     }
-    if (!digits || p != t->data + t->len) py_fail("ValueError", "could not convert string to float", file, line);
+    if (!digits || p != t->data + t->len) refuse("could not convert string to float: ", s, file, line);
     v = v / scale * ten(eneg ? -e : e);
     return neg ? -v : v;
 }
@@ -492,7 +547,7 @@ const Str *py_chr(i64 v, const char *file, int line) {
     char c = (char)v;
     return py_str_new(&c, 1, file, line);
 }
-#define ZERO py_fail("ZeroDivisionError", "division or modulo by zero", file, line)
+#define ZERO py_fail("ZeroDivisionError", "division by zero", file, line)
 double py_fdiv(double a, double b, const char *file, int line) { if (b == 0) ZERO; return a / b; }
 static double ffloor(double v) {
     if (!(v > -4.5e15 && v < 4.5e15)) return v;

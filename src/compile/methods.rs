@@ -135,8 +135,9 @@ impl<'a> Compiler<'a> {
                 Ok(self.value(b, STR, format!("py_join({o}, {}, {place})", args[0].c)))
             }
             K::Str => {
-                for a in &args {
-                    self.unify(m, e, STR, a.ty)?;
+                // Every argument is a string, except how many `replace` may change.
+                for (i, a) in args.iter().enumerate() {
+                    self.unify(m, e, if name == "replace" && i == 2 { INT } else { STR }, a.ty)?;
                 }
                 let a = args.first().map(|v| v.c.clone()).unwrap_or_default();
                 let (ty, code) = match (name, args.len()) {
@@ -146,7 +147,9 @@ impl<'a> Compiler<'a> {
                     ("lstrip", 0) => (STR, format!("py_strip({o}, 1, {place})")),
                     ("rstrip", 0) => (STR, format!("py_strip({o}, 2, {place})")),
                     ("replace", 2) => (STR, format!("py_replace({o}, {a}, {}, {place})", args[1].c)),
+                    ("replace", 3) => (STR, format!("py_replace_some({o}, {a}, {}, {}, {place})", args[1].c, args[2].c)),
                     ("find", 1) => (INT, format!("py_find({o}, {a})")),
+                    ("rfind", 1) => (INT, format!("py_rfind({o}, {a})")),
                     ("count", 1) => (INT, format!("py_count({o}, {a})")),
                     ("startswith", 1) => (BOOL, format!("py_startswith({o}, {a})")),
                     ("endswith", 1) => (BOOL, format!("py_endswith({o}, {a})")),

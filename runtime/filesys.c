@@ -6,6 +6,7 @@ void *memcpy(void *, const void *, __SIZE_TYPE__);
 static u32 info_sector;
 static u32 fat_start, data_start, root_cluster, per_cluster, fat_size, fats, clusters;
 static int mounted;
+static u32 mounted_id; /* which drive it was */
 Source fs_source;
 
 /* Sectors of the file system. */
@@ -57,6 +58,7 @@ int fs_mount(Source source) {
     root_cluster = root;
     info_sector = le16(b + 48) < at ? le16(b + 48) : 0;
     free_hint = 2;
+    mounted_id = source.memory ? 0 : disk_id(source.disk);
     return mounted = 1;
 }
 
@@ -291,6 +293,8 @@ typedef struct {
 } Place;
 
 static void walk(const Str *path, Place *p, const char *file, int line) {
+    /* A drive may have been pulled, and another put in its place: forget all about it. */
+    if (mounted && !fs_source.memory && disk_id(fs_source.disk) != mounted_id) mounted = table_dirty = table_len = 0;
     if (!mounted) fs_init();
     if (!mounted) py_fail("OSError", "no FAT32 disk attached", file, line);
     p->full = absolute(path, file, line);

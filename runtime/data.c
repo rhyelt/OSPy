@@ -200,7 +200,6 @@ u64 py_extreme(const List *l, const Desc *d, int want, const char *file, int lin
     return best;
 }
 
-static const Str *quoted(u64 v, const Desc *d, const char *file, int line);
 Dict *py_dict(const char *file, int line) { return py_alloc(sizeof(Dict), file, line); }
 _Bool py_dict_has(const Dict *m, u64 k, const Desc *kd) { return py_find_hashed((List *)&m->keys, k, kd) >= 0; }
 void py_dict_set(Dict *m, u64 k, u64 v, const Desc *kd, const char *file, int line) {
@@ -210,7 +209,7 @@ void py_dict_set(Dict *m, u64 k, u64 v, const Desc *kd, const char *file, int li
 }
 u64 py_dict_get(const Dict *m, u64 k, const Desc *kd, const char *file, int line) {
     i64 i = py_find_hashed((List *)&m->keys, k, kd);
-    if (i < 0) py_raise("KeyError", quoted(k, kd, file, line), file, line);
+    if (i < 0) py_raise("KeyError", py_show(k, kd, file, line), file, line);
     return m->vals.items[i];
 }
 u64 py_dict_get_or(const Dict *m, u64 k, u64 other, const Desc *kd) {
@@ -242,10 +241,46 @@ static const Str *text(const char *s, const char *file, int line) {
     i64 n = 0; while (s[n]) n++;
     return py_str_new(s, n, file, line);
 }
-static const Str *quoted(u64 v, const Desc *d, const char *file, int line) {
-    const Str *s = py_repr(v, d, file, line);
-    if (d->kind != D_STR && !(d->kind == D_OPT && d->a->kind == D_STR && v)) return s;
-    return py_concat(py_concat(text("'", file, line), s, file, line), text("'", file, line), file, line);
+/* A string as Python writes it in a program. */
+const Str *py_quoted(const Str *s, const char *file, int line) {
+    char quote = '\'';
+    for (i64 i = 0; i < s->len; i++) if (s->data[i] == '\'') quote = '"';
+    for (i64 i = 0; i < s->len; i++) if (s->data[i] == '"') quote = '\'';
+    char *d = py_alloc(s->len * 4 + 3, file, line);
+    i64 n = 0;
+    d[n++] = quote;
+    for (i64 i = 0; i < s->len; i++) {
+        u8 c = s->data[i];
+        char letter = c == '\n' ? 'n' : c == '\r' ? 'r' : c == '\t' ? 't' : c == '\\' || c == (u8)quote ? c : 0;
+        if (letter) d[n++] = '\\', d[n++] = letter;
+        else if (c < 32 || c == 127) d[n++] = '\\', d[n++] = 'x', d[n++] = "0123456789abcdef"[c >> 4], d[n++] = "0123456789abcdef"[c & 15];
+        else d[n++] = c;
+    }
+    d[n++] = quote;
+    return py_str_new(d, n, file, line);
+}
+/* repr(value), which is also how containers show what they hold. */
+const Str *py_show(u64 v, const Desc *d, const char *file, int line) {
+    if (d->kind == D_STR) return py_quoted((const Str *)v, file, line);
+    if (d->kind == D_OPT && v) return py_show(held(v, d), d->a, file, line);
+    if (d->kind == D_OBJ && v) {
+        d = *(const Desc *const *)v;
+        if (d->repr) return d->repr((void *)v);
+        return py_concat(py_concat(text("<", file, line), text(d->name, file, line), file, line),
+                         text(" object>", file, line), file, line);
+    }
+    return py_repr(v, d, file, line);
+}
+/* type(value).__name__, or with `full` what print(type(value)) shows. */
+const Str *py_type(u64 v, const Desc *d, int full, const char *file, int line) {
+    static const char *const names[] = {"int", "float", "bool", "str", "list", "dict", "", "NoneType", "tuple", "set", "function"};
+    if (d->kind == D_OPT && v) return py_type(held(v, d), d->a, full, file, line);
+    int own = d->kind == D_OBJ && v;
+    if (own) d = *(const Desc *const *)v;
+    const Str *name = text(own ? d->name : d->kind == D_OPT || d->kind == D_OBJ ? "NoneType" : names[d->kind], file, line);
+    if (!full) return name;
+    name = py_concat(text(own ? "<class '__main__." : "<class '", file, line), name, file, line);
+    return py_concat(name, text("'>", file, line), file, line);
 }
 /* str(value); strings inside lists and dicts are shown quoted. */
 const Str *py_repr(u64 v, const Desc *d, const char *file, int line) {
@@ -262,7 +297,7 @@ const Str *py_repr(u64 v, const Desc *d, const char *file, int line) {
         const Str *r = text("(", file, line);
         for (i64 i = 0; i < t->len; i++) {
             if (i) r = py_concat(r, text(", ", file, line), file, line);
-            r = py_concat(r, quoted(t->items[i], d->items[i], file, line), file, line);
+            r = py_concat(r, py_show(t->items[i], d->items[i], file, line), file, line);
         }
         return py_concat(r, text(t->len == 1 ? ",)" : ")", file, line), file, line);
     }
@@ -282,10 +317,10 @@ const Str *py_repr(u64 v, const Desc *d, const char *file, int line) {
         const Str *r = text(braces ? "{" : "[", file, line);
         for (i64 i = 0; i < keys->len; i++) {
             if (i) r = py_concat(r, text(", ", file, line), file, line);
-            r = py_concat(r, quoted(keys->items[i], d->a, file, line), file, line);
+            r = py_concat(r, py_show(keys->items[i], d->a, file, line), file, line);
             if (dict) {
                 r = py_concat(r, text(": ", file, line), file, line);
-                r = py_concat(r, quoted(((const Dict *)v)->vals.items[i], d->b, file, line), file, line);
+                r = py_concat(r, py_show(((const Dict *)v)->vals.items[i], d->b, file, line), file, line);
             }
         }
         return py_concat(r, text(braces ? "}" : "]", file, line), file, line);

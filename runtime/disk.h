@@ -9,6 +9,8 @@ typedef struct {
     u8 kind[16], id[16]; /* GPT's type and identity */
 } Part;
 int disk_count(void);
+/* Says whether disk `d` is still the same one: 0 inside the machine, else the USB drive's own number. */
+u32 disk_id(int d);
 u64 disk_sectors(int d);
 int disk_io(int d, u64 lba, u32 count, void *data, int writing);
 void disk_flush(int d);

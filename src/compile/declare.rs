@@ -255,6 +255,11 @@ impl<'a> Compiler<'a> {
                 }
                 for s in &c.body {
                     if let Stmt::FunctionDef(f) = s {
+                        // Python would call these by itself; here nothing would, so say so.
+                        let name = f.name.as_str();
+                        if name.starts_with("__") && name.ends_with("__") && !matches!(name, "__init__" | "__str__" | "__repr__") {
+                            return Err(module.err(s, "SyntaxError", format!("`{name}` is not supported: the only special methods are __init__, __str__ and __repr__")));
+                        }
                         let cname = method(m, c.name.as_str(), f.name.as_str());
                         self.method_class.insert(cname.clone(), id);
                         self.classes[id].methods.insert(f.name.to_string(), cname);
