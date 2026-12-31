@@ -45,10 +45,10 @@ impl<'a> Compiler<'a> {
         }
 
         // `zip(..)` passed on rather than looped over: the list of its pairs.
-        if name == "zip" && c.args.len() == 2 && c.keywords.is_empty() {
+        if name == "zip" && !c.args.is_empty() && c.keywords.is_empty() {
             let range = e.range();
             let pair = |ctx: ast::ExprContext| -> Expr {
-                let elts = ["__a", "__b"].map(|n| ast::ExprName { range, id: n.into(), ctx }.into()).to_vec();
+                let elts = (0..c.args.len()).map(|i| ast::ExprName { range, id: format!("__a{i}").into(), ctx }.into()).collect();
                 ast::ExprTuple { range, elts, ctx }.into()
             };
             let each = ast::Comprehension { range: Default::default(), target: pair(ast::ExprContext::Store), iter: e.clone(), ifs: Vec::new(), is_async: false };
@@ -70,7 +70,8 @@ impl<'a> Compiler<'a> {
             let (list, elem) = self.new_list(b, e, key, name == "set");
             let items = self.open_loop(b, &c.args[0])?;
             // `zip` and `enumerate` give several values a round: they become a tuple.
-            let item = if items.len() == 1 { items[0].clone() } else { self.pair(b, e, items) };
+            let zipped = c.args[0].as_call_expr().is_some_and(|z| dotted(&z.func).as_deref() == Some("zip"));
+            let item = if items.len() == 1 && !zipped { items[0].clone() } else { self.pair(b, e, items) };
             self.push(b, e, e, &list.c, item, elem, name == "set")?;
             b.line("}".into());
             if name == "sorted" {

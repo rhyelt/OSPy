@@ -170,16 +170,6 @@ impl<'a> Compiler<'a> {
         let obj = self.value(b, ty, format!("py_alloc(sizeof(struct C{class}), {place})"));
         let d = self.desc(ty);
         b.line(format!("({})->desc = &{d};", obj.c));
-        // The nearest definition is stored last, so it is the one that stays.
-        for k in self.classes[class].mro.clone().into_iter().rev() {
-            for (var, _, copied) in self.classes[k].vars.clone() {
-                if copied {
-                    let (m, owner) = (self.classes[k].module, self.classes[k].name.clone());
-                    let (slot, ..) = self.global(m, &format!("{owner}__{var}"));
-                    b.line(format!("((struct C{class} *){})->a_{var} = {slot};", obj.c));
-                }
-            }
-        }
         let name = self.classes[class].name.clone();
         if let Some(init) = self.find_method(class, "__init__") {
             self.invoke(b, e, c, &init, &name, Some(obj.clone()))?;
@@ -207,8 +197,18 @@ impl<'a> Compiler<'a> {
             ));
         }
         let place = "\"?\", 0";
-        let v = self.value(b, ty, format!("py_alloc(sizeof(Closure), {place})"));
+        if let K::Func(id) = self.t.kind(ty) {
+            if !self.t.optional_set.contains(&id) {
+                self.t.optional_set.insert(id);
+                self.t.optional[id] = f.defaults.len();
+            }
+        }
+        let v = self.value(b, ty, format!("py_alloc(sizeof(Closure) + {} * 8, {place})", f.defaults.len()));
         b.line(format!("({})->fn = (void *){adapter};", v.c));
+        for (i, (slot, ty)) in f.defaults.iter().rev().enumerate() {
+            let slot = self.slot(&val(slot.clone(), *ty));
+            b.line(format!("({})->cap[{i}] = {slot};", v.c));
+        }
         v
     }
 
@@ -228,12 +228,32 @@ impl<'a> Compiler<'a> {
         self.lambda(b, e, &ast::ExprLambda { range, args: Box::new(args), body: Box::new(call) })
     }
 
+    /// Computes the defaults of a `def` or `lambda` where it is made and notes on
+    /// its type how many there are. They come last parameter first.
+    pub(super) fn bound_defaults(&mut self, b: &mut Body, args: &ast::Arguments, types: &[Ty], ty: Ty) -> Result<Vec<String>> {
+        let mut values = Vec::new();
+        for (p, want) in args.args.iter().zip(types) {
+            let Some(default) = &p.default else { continue };
+            let v = self.raw(b, default)?;
+            let v = self.coerce(b, &**default, v, *want)?;
+            let kept = self.value(b, *want, v.c);
+            values.push(self.slot(&kept));
+        }
+        values.reverse();
+        if let K::Func(id) = self.t.kind(ty) {
+            if self.t.optional_set.insert(id) {
+                self.t.optional[id] = values.len();
+            }
+        }
+        Ok(values)
+    }
+
     /// `lambda`: a C function plus the variables it uses.
     pub(super) fn lambda(&mut self, b: &mut Body, e: &Expr, l: &ast::ExprLambda) -> Result<Val> {
         let m = b.m;
         let a = &l.args;
-        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.vararg.is_some() || a.kwarg.is_some() || a.args.iter().any(|p| p.default.is_some()) {
-            return Err(self.err(m, e, "SyntaxError", "a lambda may have only plain parameters"));
+        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.vararg.is_some() || a.kwarg.is_some() {
+            return Err(self.err(m, e, "SyntaxError", "a lambda may have only plain parameters and defaults"));
         }
         let key = self.scoped(b, e, "lambda");
         let params: Vec<String> = a.args.iter().map(|p| p.def.arg.to_string()).collect();
@@ -241,6 +261,7 @@ impl<'a> Compiler<'a> {
         let ret = self.t.var(format!("{key}r"));
         let ty = self.t.func(key.clone(), types.clone(), ret);
         let place = self.place(m, e);
+        let defaults = self.bound_defaults(b, a, &types, ty)?;
 
         let mut used = BTreeSet::new();
         names_in(&l.body, &mut used);
@@ -259,6 +280,7 @@ impl<'a> Compiler<'a> {
         inner.local_names = params.iter().chain(&shared).cloned().collect();
         inner.cells = shared.iter().cloned().collect();
         inner.captured = shared.clone();
+        inner.ndefaults = defaults.len();
         for name in &shared {
             let ty = self.variable(b, e, name)?.2;
             inner.locals.insert(name.clone(), ty);
@@ -269,7 +291,7 @@ impl<'a> Compiler<'a> {
             inner.comps.push((p.clone(), val(format!("a{i}"), *t)));
         }
         for (i, (name, v)) in copied.iter().zip(&values).enumerate() {
-            let raw = self.unslot(&format!("self->cap[{}]", shared.len() + i), v.ty);
+            let raw = self.unslot(&format!("self->cap[{}]", defaults.len() + shared.len() + i), v.ty);
             inner.comps.push((name.clone(), val(format!("({raw})"), v.ty)));
         }
         let result = self.raw(&mut inner, &l.body)?;
@@ -287,14 +309,17 @@ impl<'a> Compiler<'a> {
             inner.out
         ));
 
-        let closure = self.value(b, ty, format!("py_alloc(sizeof(Closure) + {} * 8, {place})", shared.len() + copied.len()));
+        let closure = self.value(b, ty, format!("py_alloc(sizeof(Closure) + {} * 8, {place})", defaults.len() + shared.len() + copied.len()));
+        for (i, value) in defaults.iter().enumerate() {
+            b.line(format!("({})->cap[{i}] = {value};", closure.c));
+        }
         b.line(format!("({})->fn = (void *){fname};", closure.c));
         for (i, name) in shared.iter().enumerate() {
-            b.line(format!("({})->cap[{i}] = (u64)(__UINTPTR_TYPE__)c_{name};", closure.c));
+            b.line(format!("({})->cap[{}] = (u64)(__UINTPTR_TYPE__)c_{name};", closure.c, defaults.len() + i));
         }
         for (i, v) in values.iter().enumerate() {
             let slot = self.slot(v);
-            b.line(format!("({})->cap[{}] = {slot};", closure.c, shared.len() + i));
+            b.line(format!("({})->cap[{}] = {slot};", closure.c, defaults.len() + shared.len() + i));
         }
         Ok(closure)
     }
@@ -316,14 +341,20 @@ impl<'a> Compiler<'a> {
             _ => return Err(self.err(m, node, "TypeError", format!("{} cannot be called", self.t.name(f.ty)))),
         };
         let (types, ret) = self.t.funcs[id].clone();
-        if types.len() != args.len() {
+        let optional = self.t.optional[id];
+        if args.len() > types.len() || args.len() + optional < types.len() {
             return Err(self.err(m, node, "TypeError", format!("this function takes {} arguments but {} were given", types.len(), args.len())));
         }
         let mut list = vec![f.c.clone()];
         let mut sig = vec!["Closure *".to_string()];
+        let given = args.len();
         for (v, want) in args.into_iter().zip(&types) {
             list.push(self.coerce(b, node, v, *want)?.c);
             sig.push(self.t.c(*want));
+        }
+        for i in given..types.len() {
+            list.push(self.unslot(&format!("({})->cap[{}]", f.c, types.len() - 1 - i), types[i]));
+            sig.push(self.t.c(types[i]));
         }
         let call = format!("(({} (*)({}))({})->fn)({})", self.t.c(ret), sig.join(", "), f.c, list.join(", "));
         if self.t.kind(ret) == K::None {

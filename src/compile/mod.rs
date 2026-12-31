@@ -149,6 +149,8 @@ struct Body {
     cells: BTreeSet<String>,
     /// The cells this function was handed by the one around it, in order.
     captured: Vec<String>,
+    /// How many defaults come before those cells.
+    ndefaults: usize,
     /// In a generator, the type of the values it yields.
     yields: Option<Ty>,
 }
@@ -646,6 +648,7 @@ impl Body {
             ret: NONE,
             cells: BTreeSet::new(),
             captured: Vec::new(),
+            ndefaults: 0,
             yields: None,
         }
     }

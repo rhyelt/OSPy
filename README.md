@@ -43,10 +43,10 @@ See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 
 ## Limits
 - No `**kwargs` or decorators on methods. The only special methods are `__init__`, `__str__` and `__repr__`. `*args` is a list, and a function that has it is called directly, not through a variable.
-- A function inside a function takes plain parameters only. A generator cannot `return` a value or receive one with `send()`.
+- A generator cannot `return` a value or receive one with `send()`.
 - `map()`, `filter()`, `zip()`, `enumerate()` and generator expressions are lazy when assigned to a name or returned; written straight into another call they are built as lists. `dict.items()` is a list, not a view.
 - A `lambda` made inside a comprehension keeps that round's value.
-- A class variable that objects also set (`self.count += 1`) or a subclass redefines is copied into each new object, so it cannot then be changed through the class.
+- A class variable is changed through the class that defines it, not through a subclass that only inherits it.
 - UEFI boot needs about 192 MB of RAM.
 - `kernel.sound` and `http` are x86 only. `kernel.gui` on ARM and RISC-V needs QEMU's `ramfb` display.
 - USB drivers have been tested in QEMU and VirtualBox, not on real hardware.

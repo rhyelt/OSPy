@@ -90,7 +90,7 @@ impl Lazy<'_> {
                     let iter = if n == 0 { name(at, "__it", false) } else { c.iter.clone() };
                     body = for_(at, c.target.clone(), iter, body);
                 }
-                (vec!["__it"], vec![first.iter.clone()], body)
+                (vec!["__it".to_string()], vec![first.iter.clone()], body)
             }
             Expr::Call(c) if c.keywords.is_empty() => {
                 let called = c.func.as_name_expr()?.id.as_str();
@@ -103,7 +103,7 @@ impl Lazy<'_> {
                     ("map", 2) => {
                         let made = call(at, c.args[0].clone(), vec![x()]);
                         let body = for_(at, name(at, "__x", true), name(at, "__it", false), yield_(at, made));
-                        (vec!["__it"], vec![c.args[1].clone()], body)
+                        (vec!["__it".to_string()], vec![c.args[1].clone()], body)
                     }
                     ("filter", 2) => {
                         let test = match &c.args[0] {
@@ -111,17 +111,19 @@ impl Lazy<'_> {
                             f => call(at, f.clone(), vec![x()]),
                         };
                         let body = for_(at, name(at, "__x", true), name(at, "__it", false), if_(at, test, yield_(at, x())));
-                        (vec!["__it"], vec![c.args[1].clone()], body)
+                        (vec!["__it".to_string()], vec![c.args[1].clone()], body)
                     }
-                    ("zip", 2) => {
-                        let both = call(at, name(at, "zip", false), vec![name(c.args[0].range(), "__a", false), name(c.args[1].range(), "__b", false)]);
-                        let body = for_(at, pair("__x", "__y", true), both, yield_(at, pair("__x", "__y", false)));
-                        (vec!["__a", "__b"], c.args.clone(), body)
+                    ("zip", n @ 1..) => {
+                        let params: Vec<String> = (0..n).map(|i| format!("__a{i}")).collect();
+                        let each = |store| tuple(at, (0..n).map(|i| name(at, &format!("__x{i}"), store)).collect(), store);
+                        let all = call(at, name(at, "zip", false), params.iter().zip(&c.args).map(|(p, a)| name(a.range(), p, false)).collect());
+                        let body = for_(at, each(true), all, yield_(at, each(false)));
+                        (params, c.args.clone(), body)
                     }
                     ("enumerate", 1) => {
                         let counted = call(at, name(at, "enumerate", false), vec![name(at, "__it", false)]);
                         let body = for_(at, pair("__i", "__x", true), counted, yield_(at, pair("__i", "__x", false)));
-                        (vec!["__it"], c.args.clone(), body)
+                        (vec!["__it".to_string()], c.args.clone(), body)
                     }
                     _ => return None,
                 }
@@ -134,7 +136,7 @@ impl Lazy<'_> {
         let (mut kept, mut passed, mut body) = (Vec::new(), Vec::new(), body);
         for (param, arg) in params.into_iter().zip(args) {
             if arg.as_call_expr().is_some_and(|c| c.func.as_name_expr().is_some_and(|n| n.id.as_str() == "range")) {
-                inline(&mut body, param, &arg);
+                inline(&mut body, &param, &arg);
             } else {
                 kept.push(param);
                 passed.push(arg);

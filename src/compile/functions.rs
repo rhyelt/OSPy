@@ -108,7 +108,7 @@ impl<'a> Compiler<'a> {
         for v in &b.cells {
             let shape = format!("struct {{ {} v; _Bool s; }} *c_{v}", self.t.c(b.locals[v]));
             match b.captured.iter().position(|c| c == v) {
-                Some(i) => decls.push_str(&format!("    {shape} = (void *)(__UINTPTR_TYPE__)self->cap[{i}];\n")),
+                Some(i) => decls.push_str(&format!("    {shape} = (void *)(__UINTPTR_TYPE__)self->cap[{}];\n", b.ndefaults + i)),
                 None => {
                     decls.push_str(&format!("    {shape} = py_alloc(sizeof *c_{v}, {place});\n"));
                     if b.params.contains(v) {
@@ -123,12 +123,15 @@ impl<'a> Compiler<'a> {
     }
 
     /// A record of a C function and the cells it works with.
-    pub(super) fn closure(&mut self, b: &mut Body, node: &impl Ranged, ty: Ty, fname: &str, cells: &[String]) -> Val {
+    pub(super) fn closure(&mut self, b: &mut Body, node: &impl Ranged, ty: Ty, fname: &str, defaults: &[String], cells: &[String]) -> Val {
         let place = self.place(b.m, node);
-        let v = self.value(b, ty, format!("py_alloc(sizeof(Closure) + {} * 8, {place})", cells.len()));
+        let v = self.value(b, ty, format!("py_alloc(sizeof(Closure) + {} * 8, {place})", defaults.len() + cells.len()));
         b.line(format!("({})->fn = (void *){fname};", v.c));
+        for (i, value) in defaults.iter().enumerate() {
+            b.line(format!("({})->cap[{i}] = {value};", v.c));
+        }
         for (i, name) in cells.iter().enumerate() {
-            b.line(format!("({})->cap[{i}] = (u64)(__UINTPTR_TYPE__)c_{name};", v.c));
+            b.line(format!("({})->cap[{}] = (u64)(__UINTPTR_TYPE__)c_{name};", v.c, defaults.len() + i));
         }
         v
     }
@@ -137,8 +140,8 @@ impl<'a> Compiler<'a> {
     pub(super) fn nested(&mut self, b: &mut Body, s: &Stmt, f: &ast::StmtFunctionDef) -> Result<()> {
         let m = b.m;
         let a = &f.args;
-        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.vararg.is_some() || a.kwarg.is_some() || a.args.iter().any(|p| p.default.is_some()) {
-            return Err(self.err(m, s, "SyntaxError", "a function inside a function may have only plain parameters"));
+        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.vararg.is_some() || a.kwarg.is_some() {
+            return Err(self.err(m, s, "SyntaxError", "a function inside a function may have only plain parameters and defaults"));
         }
         let key = self.scoped(b, s, "def");
         let mut params = Vec::new();
@@ -164,11 +167,14 @@ impl<'a> Compiler<'a> {
             inner.locals.insert(name.clone(), ty);
         }
         inner.captured = captured.clone();
+        let types: Vec<Ty> = params.iter().map(|p| p.1).collect();
+        let defaults = self.bound_defaults(b, a, &types, ty)?;
+        inner.ndefaults = defaults.len();
         let fname = format!("def{m}_{}", self.anon);
         self.anon += 1;
         let code = self.define(&mut inner, f, &fname, &params, ret, true)?;
         self.thunks.push(format!("static {code}"));
-        let value = self.closure(b, s, ty, &fname, &captured);
+        let value = self.closure(b, s, ty, &fname, &defaults, &captured);
         self.decorate(b, f, value)
     }
 

@@ -48,12 +48,11 @@ impl<'a> Compiler<'a> {
                 }
                 _ => {}
             }
-            if dotted(&c.func).as_deref() == Some("zip") && c.args.len() == 2 {
-                let x = self.expr(b, &c.args[0])?;
-                let y = self.expr(b, &c.args[1])?;
+            if dotted(&c.func).as_deref() == Some("zip") && !c.args.is_empty() {
+                let values = c.args.iter().map(|a| self.expr(b, a)).collect::<Result<Vec<_>>>()?;
                 // Lists are read by position; a generator only gives what is asked of it.
                 let mut sources = Vec::new();
-                for (node, v) in c.args.iter().zip([x, y]) {
+                for (node, v) in c.args.iter().zip(values) {
                     sources.push(if matches!(self.t.kind(v.ty), K::Gen(_)) { v } else { self.collect(b, node, v)? });
                 }
                 b.line(format!("for (i64 {i} = 0;; {i}++) {{"));
@@ -247,9 +246,9 @@ impl<'a> Compiler<'a> {
                 b.line(format!("{slot} = {}; {flag} = 1;", v.c));
             }
             Expr::Attribute(a) => {
-                if let Some((slot, ty, copied)) = self.class_attr(b, a) {
-                    if copied {
-                        return Err(self.err(m, target, "TypeError", format!("objects have their own `{}`, so it cannot be changed through the class", a.attr)));
+                if let Some((slot, ty, own)) = self.class_attr(b, a) {
+                    if !own {
+                        return Err(self.err(m, target, "TypeError", format!("`{}` belongs to a base class; set it there, or define it in this class too", a.attr)));
                     }
                     let v = self.coerce(b, target, v, ty)?;
                     b.line(format!("{slot} = {};", v.c));
@@ -268,6 +267,7 @@ impl<'a> Compiler<'a> {
                         let (slot, ty) = self.field(b, target, c, &obj.c, a.attr.as_str(), true)?;
                         let v = self.coerce(b, target, v, ty)?;
                         b.line(format!("{slot} = {};", v.c));
+                        self.mark_set(b, target, c, &obj.c, a.attr.as_str())?;
                     }
                     K::Var => {}
                     _ => return Err(self.err(m, target, "TypeError", "cannot set attributes on this")),
@@ -461,7 +461,8 @@ impl<'a> Compiler<'a> {
                     };
                 };
                 let (slot, ty) = self.field(b, target, c, &obj.c, x.attr.as_str(), false)?;
-                let old = self.value(b, ty, slot.clone());
+                let current = self.read_field(b, target, c, &obj.c, x.attr.as_str(), slot.clone());
+                let old = self.value(b, ty, current);
                 let right = self.expr(b, &a.value)?;
                 if let (K::List(_), ast::Operator::Add) = (self.t.kind(ty), a.op) {
                     self.unify(m, target, ty, right.ty)?;
@@ -472,6 +473,7 @@ impl<'a> Compiler<'a> {
                 let new = self.binop(b, a, a.op, old, right)?;
                 let new = self.coerce(b, target, new, ty)?;
                 b.line(format!("{slot} = {};", new.c));
+                self.mark_set(b, target, c, &obj.c, x.attr.as_str())?;
                 Ok(())
             }
             _ => {

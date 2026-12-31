@@ -41,6 +41,11 @@ pub struct Types {
     pub tuples: Vec<Vec<Ty>>,
     /// Parameter and result types of each function type.
     pub funcs: Vec<(Vec<Ty>, Ty)>,
+    /// How many of each function type's last parameters may be left out. Their
+    /// defaults are in the closure, the last parameter's first.
+    pub optional: Vec<usize>,
+    /// The function types whose count has been given.
+    pub optional_set: HashSet<usize>,
     /// Class types that were worked out from values, and may still move to a base class.
     soft: HashSet<Ty>,
     /// Bumped whenever something new is learned.
@@ -50,7 +55,7 @@ pub struct Types {
 impl Types {
     pub fn new() -> Types {
         let base = [K::Int, K::Float, K::Bool, K::Str, K::None, K::File];
-        Types { nodes: base.into_iter().enumerate().collect(), keyed: HashMap::new(), class_names: Vec::new(), class_mro: Vec::new(), tuples: Vec::new(), funcs: Vec::new(), soft: HashSet::new(), changes: 0 }
+        Types { nodes: base.into_iter().enumerate().collect(), keyed: HashMap::new(), class_names: Vec::new(), class_mro: Vec::new(), tuples: Vec::new(), funcs: Vec::new(), optional: Vec::new(), optional_set: HashSet::new(), soft: HashSet::new(), changes: 0 }
     }
     pub fn add(&mut self, k: K) -> Ty {
         let id = self.nodes.len();
@@ -82,6 +87,7 @@ impl Types {
             return *t;
         }
         self.funcs.push((params, ret));
+        self.optional.push(0);
         let id = self.funcs.len() - 1;
         self.keyed(key, K::Func(id))
     }
@@ -179,6 +185,10 @@ impl Types {
             (K::Set(x), K::Set(y)) | (K::Gen(x), K::Gen(y)) => self.unify(x, y),
             (K::Dict(k1, v1), K::Dict(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
             (K::Tuple(_), K::Tuple(_)) | (K::Func(_), K::Func(_)) => {
+                if let (K::Func(i), K::Func(j)) = (self.nodes[a].1, self.nodes[b].1) {
+                    let least = self.optional[i].min(self.optional[j]);
+                    (self.optional[i], self.optional[j]) = (least, least);
+                }
                 let (x, y) = (self.parts(a), self.parts(b));
                 x.len() == y.len() && x.into_iter().zip(y).all(|(x, y)| self.unify(x, y))
             }

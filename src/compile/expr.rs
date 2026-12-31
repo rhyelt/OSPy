@@ -97,6 +97,7 @@ impl<'a> Compiler<'a> {
                 match self.kind(b, e, obj.ty)? {
                     K::Class(c) => {
                         let (slot, ty) = self.field(b, e, c, &obj.c, a.attr.as_str(), false)?;
+                        let slot = self.read_field(b, e, c, &obj.c, a.attr.as_str(), slot);
                         let v = self.value(b, ty, slot);
                         if self.t.is_pointer(ty) && !matches!(self.t.kind(ty), K::Class(_) | K::Opt(_)) {
                             b.line(format!("py_need({} != 0, \"attribute '{}' was never set\", {place});", v.c, a.attr));

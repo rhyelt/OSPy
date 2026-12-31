@@ -399,6 +399,8 @@ impl<'a> Compiler<'a> {
                 let defined = (0..self.classes.len()).filter(|k| related(*k) && self.classes[*k].vars.iter().any(|v| v.0 == name)).count();
                 if defined > 1 || set.contains(&name) {
                     self.classes[id].vars[n].2 = true;
+                    // An object's own value, and whether it has one yet.
+                    self.classes[id].fields.push((format!("{name}__set"), BOOL));
                     self.classes[id].fields.push((name, ty));
                 }
             }
@@ -419,10 +421,50 @@ impl<'a> Compiler<'a> {
         }
         let ty = self.named_type(b.m, &class)?;
         let K::Class(c) = self.t.kind(ty) else { return None };
-        let (owner, _, copied) = self.find_var(c, a.attr.as_str())?;
+        let (owner, ..) = self.find_var(c, a.attr.as_str())?;
         let (m, class) = (self.classes[owner].module, self.classes[owner].name.clone());
         let (slot, _, ty) = self.global(m, &format!("{class}__{}", a.attr));
-        Some((slot, ty, copied))
+        Some((slot, ty, owner == c))
+    }
+
+    /// `obj.name` read: a class variable the object has not set itself is its class's.
+    pub(super) fn read_field(&mut self, b: &mut Body, node: &impl Ranged, c: usize, obj: &str, name: &str, slot: String) -> String {
+        if !self.find_var(c, name).is_some_and(|v| v.2) && !self.classes[c].family.iter().any(|&k| self.find_var(k, name).is_some_and(|v| v.2)) {
+            return slot;
+        }
+        let flag = self.field(b, node, c, obj, &format!("{name}__set"), false).map(|f| f.0).unwrap_or_else(|_| "0".into());
+        // Which class's value: the object's real class decides.
+        let mut usual = None;
+        let mut others = Vec::new();
+        for k in 0..self.classes.len() {
+            if !self.t.is_sub(k, c) {
+                continue;
+            }
+            let Some((owner, ..)) = self.find_var(k, name) else { continue };
+            let (m, class) = (self.classes[owner].module, self.classes[owner].name.clone());
+            let global = self.global(m, &format!("{class}__{name}")).0;
+            if k == c || usual.is_none() {
+                usual = Some(global);
+            } else {
+                others.push((k, global));
+            }
+        }
+        let Some(mut value) = usual else { return slot };
+        for (k, global) in others {
+            let ty = self.class_type(k);
+            let d = self.desc(ty);
+            value = format!("(({obj})->desc == &{d} ? {global} : {value})");
+        }
+        format!("({flag} ? {slot} : {value})")
+    }
+
+    /// Notes that an object now has its own value of a class variable.
+    pub(super) fn mark_set(&mut self, b: &mut Body, node: &impl Ranged, c: usize, obj: &str, name: &str) -> Result<()> {
+        if self.classes[c].family.iter().any(|&k| self.classes[k].vars.iter().any(|v| v.0 == name && v.2)) {
+            let flag = self.field(b, node, c, obj, &format!("{name}__set"), false)?.0;
+            b.line(format!("{flag} = 1;"));
+        }
+        Ok(())
     }
 
     /// Python's method resolution order (C3).
