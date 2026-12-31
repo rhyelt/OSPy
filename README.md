@@ -28,9 +28,10 @@ Needs: `clang`, `ld.lld`, `grub-mkrescue`, `xorriso`, and `mtools` (for UEFI boo
 - Functions with default and keyword arguments, `*args`, `lambda`, and functions passed as values.
 - Functions inside functions, closures, `nonlocal` and decorators.
 - Generators: `yield`, `yield from` and `next()`.
-- Classes with single and multiple inheritance, `super()` and `isinstance()`.
+- Classes with single and multiple inheritance, class variables, `super()` and `isinstance()`.
 - `None` for any type (`Optional[int]`, `str | None`, or just assigning it). Using a `None` value raises `TypeError`.
-- f-strings (`{x:.2f}`, `{x:>8}`, `{x:03}`, `{x:,}`), list, set and dict comprehensions, slicing.
+- `del`, `:=` and `def` inside `if` or a loop.
+- f-strings (`{x!r}`, `{x=}`, `{x:.2f}`, `{x:>8}`, `{x:03}`, `{x:,}`), list, set and dict comprehensions, slicing.
 - `try`/`except`/`finally`, `raise`, `assert`, `with`.
 - Imports across files and folders.
 - `any`, `all`, `divmod`, `pow`, `reversed`, `hex`, `bin`, `int(text, base)` and the usual built-ins.
@@ -45,6 +46,7 @@ See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 - A function inside a function takes plain parameters only. A generator cannot `return` a value or receive one with `send()`.
 - `map()`, `filter()`, `zip()`, `enumerate()` and generator expressions are lazy when assigned to a name or returned; written straight into another call they are built as lists. `dict.items()` is a list, not a view.
 - A `lambda` made inside a comprehension keeps that round's value.
+- A class variable that objects also set (`self.count += 1`) or a subclass redefines is copied into each new object, so it cannot then be changed through the class.
 - UEFI boot needs about 192 MB of RAM.
 - `kernel.sound` and `http` are x86 only. `kernel.gui` on ARM and RISC-V needs QEMU's `ramfb` display.
 - USB drivers have been tested in QEMU and VirtualBox, not on real hardware.

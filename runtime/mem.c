@@ -82,38 +82,52 @@ static void collect(void) {
     }
     /* Sweep, joining neighbouring free blocks. */
     free_list = 0;
-    Block *last = 0;
+    Block *last = 0, **tail = &free_list; /* kept in address order, so low space fills first */
     for (u32 u = 0; u < UNITS;) {
         Block *b = block_at(u);
         u32 n = b->units;
         if (b->state == MARKED) { b->state = USED; last = 0; }
         else if (last) { last->units += n; starts[u / 8] &= ~(1 << (u % 8)); }
-        else { b->state = FREE; b->next = free_list; free_list = b; last = b; }
+        else { b->state = FREE; b->next = 0; *tail = b; tail = &b->next; last = b; }
         u += n;
     }
 }
 
+/* From this size (64 KiB) blocks come from the top of the heap, away from the small ones
+   that would otherwise be left scattered through the room they need. */
+#define LARGE 4096
+
 static void *take(u32 need) {
+    Block **found = 0;
     for (Block **link = &free_list; *link; link = &(*link)->next) {
-        Block *b = *link;
-        if (b->units < need) continue;
-        if (b->units >= need + 2) {
-            u32 u = (u32)(((u8 *)b - heap) / GRAIN) + need;
-            Block *rest = block_at(u);
-            rest->units = b->units - need;
+        if ((*link)->units < need) continue;
+        found = link;
+        if (need < LARGE) break;
+    }
+    if (!found) return 0;
+    Block *b = *found;
+    if (b->units >= need + 2) {
+        u32 at = (u32)(((u8 *)b - heap) / GRAIN), left = b->units - need;
+        if (need < LARGE) { /* the start of the block is used, the rest stays free */
+            Block *rest = block_at(at + need);
+            rest->units = left;
             rest->state = FREE;
             rest->next = b->next;
-            set_start(u);
-            *link = rest;
+            set_start(at + need);
+            *found = rest;
             b->units = need;
-        } else *link = b->next;
-        b->state = USED;
-        b->next = 0;
-        u8 *data = (u8 *)b + GRAIN;
-        __builtin_memset(data, 0, (__SIZE_TYPE__)(b->units - 1) * GRAIN);
-        return data;
-    }
-    return 0;
+        } else { /* the end of it is used */
+            b->units = left;
+            b = block_at(at + left);
+            b->units = need;
+            set_start(at + left);
+        }
+    } else *found = b->next;
+    b->state = USED;
+    b->next = 0;
+    u8 *data = (u8 *)b + GRAIN;
+    __builtin_memset(data, 0, (__SIZE_TYPE__)(b->units - 1) * GRAIN);
+    return data;
 }
 
 void *py_alloc(i64 n, const char *file, int line) {

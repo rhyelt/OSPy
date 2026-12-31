@@ -20,6 +20,11 @@ impl<'a> Compiler<'a> {
         let Some(row) = path.strip_prefix("kernel.").and_then(|name| TABLE.lines().find(|l| l.split(' ').next() == Some(name))) else {
             return Err(self.err(b.m, e, "AttributeError", format!("`{path}` does not exist")));
         };
+        // Its code is only in the build when some file imports it.
+        let module = path.split('.').nth(1).unwrap_or("");
+        if !self.p.kernel.contains(module) {
+            return Err(self.err(b.m, e, "ImportError", format!("add `import kernel.{module}` to use `{path}`")));
+        }
         let strs = self.t.keyed("list[str]".into(), K::List(STR));
         let ty = |code: &str| match code {
             "i" => INT,

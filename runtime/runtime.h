@@ -89,6 +89,7 @@ List *py_list_step(const List *l, i64 lo, i64 hi, i64 step, int given, const cha
 int py_str_cmp(const Str *a, const Str *b);
 i64 py_find(const Str *hay, const Str *needle);
 i64 py_rfind(const Str *hay, const Str *needle);
+i64 py_index_of(const Str *hay, const Str *needle, const char *file, int line);
 i64 py_count(const Str *hay, const Str *needle);
 _Bool py_startswith(const Str *a, const Str *b);
 _Bool py_endswith(const Str *a, const Str *b);
@@ -151,6 +152,7 @@ int py_order(u64 a, u64 b, const Desc *d);
 const Str *py_repr(u64 v, const Desc *d, const char *file, int line);
 Dict *py_dict(const char *file, int line);
 void py_dict_set(Dict *m, u64 k, u64 v, const Desc *kd, const char *file, int line);
+u64 py_dict_setdefault(Dict *m, u64 k, u64 other, const Desc *kd, const char *file, int line);
 u64 py_dict_get(const Dict *m, u64 k, const Desc *kd, const char *file, int line);
 u64 py_dict_get_or(const Dict *m, u64 k, u64 other, const Desc *kd);
 _Bool py_dict_has(const Dict *m, u64 k, const Desc *kd);

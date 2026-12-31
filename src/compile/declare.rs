@@ -186,7 +186,7 @@ impl<'a> Compiler<'a> {
                             }
                             _ => {
                                 let id = self.classes.len();
-                                self.classes.push(Class { module: m, name: name.clone(), fields: Vec::new(), bases: Vec::new(), mro: vec![id], family: Default::default(), methods: BTreeMap::new() });
+                                self.classes.push(Class { module: m, name: name.clone(), fields: Vec::new(), bases: Vec::new(), mro: vec![id], family: Default::default(), vars: Vec::new(), methods: BTreeMap::new() });
                                 self.t.class_names.push(name.clone());
                                 self.t.class_mro.push(vec![id]);
                                 table.insert(name, Sym::Class(id));
@@ -271,6 +271,7 @@ impl<'a> Compiler<'a> {
             self.order(id, &mut Vec::new())?;
         }
         self.group_classes();
+        self.class_vars()?;
         for (m, module) in self.p.modules.iter().enumerate() {
             for stmt in &module.body {
                 match stmt {
@@ -285,7 +286,7 @@ impl<'a> Compiler<'a> {
                                     let name = dotted(&a.target).unwrap_or_default();
                                     self.classes[id].fields.push((name, ty));
                                 }
-                                Stmt::Pass(_) => {}
+                                Stmt::Pass(_) | Stmt::Assign(_) | Stmt::AnnAssign(_) => {}
                                 Stmt::Expr(e) if literal_str(&e.value).is_some() => {}
                                 _ => return Err(module.err(s, "SyntaxError", "a class may contain only methods and `name: type` fields")),
                             }
@@ -314,6 +315,114 @@ impl<'a> Compiler<'a> {
             }
         }
         Ok(())
+    }
+
+    /// The name and value a statement in a class body gives a class variable.
+    fn class_var<'s>(s: &'s Stmt) -> Option<(&'s str, &'s Expr, Option<&'s Expr>)> {
+        match s {
+            Stmt::Assign(a) => match &a.targets[..] {
+                [Expr::Name(n)] => Some((n.id.as_str(), &a.value, None)),
+                _ => None,
+            },
+            Stmt::AnnAssign(a) => match (&*a.target, &a.value) {
+                (Expr::Name(n), Some(v)) => Some((n.id.as_str(), v, Some(&a.annotation))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Runs one `name = value` of a class body.
+    pub(super) fn class_body(&mut self, top: &mut Body, class: &str, s: &Stmt) -> Result<()> {
+        let Some((name, value, _)) = Self::class_var(s) else { return Ok(()) };
+        let (slot, flag, ty) = self.global(top.m, &format!("{class}__{name}"));
+        let v = self.raw(top, value)?;
+        let v = self.coerce(top, value, v, ty)?;
+        top.line(format!("{slot} = {}; {flag} = 1;", v.c));
+        Ok(())
+    }
+
+    fn class_vars(&mut self) -> Result<()> {
+        // Every name set as an attribute somewhere: `x.name = ..` or `x.name += ..`.
+        let mut set = HashSet::new();
+        let classes: HashSet<String> = self.classes.iter().map(|c| c.name.clone()).collect();
+        fn attrs(e: &Expr, out: &mut HashSet<String>) {
+            match e {
+                // Kept with what it was set on, to tell `Class.name` from `object.name`.
+                Expr::Attribute(a) => {
+                    out.insert(format!("{}.{}", dotted(&a.value).unwrap_or_default(), a.attr));
+                }
+                Expr::Tuple(t) => t.elts.iter().for_each(|x| attrs(x, out)),
+                _ => {}
+            }
+        }
+        fn stores(body: &[Stmt], out: &mut HashSet<String>) {
+            walk(body, &mut |s| match s {
+                Stmt::Assign(a) => a.targets.iter().for_each(|t| attrs(t, out)),
+                Stmt::AnnAssign(a) => attrs(&a.target, out),
+                Stmt::AugAssign(a) => attrs(&a.target, out),
+                Stmt::FunctionDef(f) => stores(&f.body, out),
+                Stmt::ClassDef(c) => stores(&c.body, out),
+                _ => {}
+            });
+        }
+        for module in &self.p.modules {
+            stores(&module.body, &mut set);
+        }
+        for (m, module) in self.p.modules.iter().enumerate() {
+            for stmt in &module.body {
+                let Stmt::ClassDef(c) = stmt else { continue };
+                let Some(Sym::Class(id)) = self.names[m].get(c.name.as_str()).cloned() else { continue };
+                for s in &c.body {
+                    if let Some((name, _, hint)) = Self::class_var(s) {
+                        let ty = self.global(m, &format!("{}__{name}", c.name)).2;
+                        if let Some(hint) = hint {
+                            let want = self.annotation(m, hint)?;
+                            self.unify(m, s, want, ty)?;
+                        }
+                        self.classes[id].vars.push((name.to_string(), ty, false));
+                    } else if matches!(s, Stmt::Assign(_)) {
+                        return Err(module.err(s, "SyntaxError", "a class variable is `name = value`"));
+                    }
+                }
+            }
+        }
+        let set: HashSet<String> = set.iter().filter_map(|full| full.rsplit_once('.'))
+            .filter(|(on, _)| !classes.contains(on.rsplit('.').next().unwrap_or("")))
+            .map(|(_, name)| name.to_string())
+            .collect();
+        for id in 0..self.classes.len() {
+            for n in 0..self.classes[id].vars.len() {
+                let (name, ty, _) = self.classes[id].vars[n].clone();
+                // Classes that one object can belong to together with this one.
+                let related = |k: usize| self.classes.iter().any(|x| x.mro.contains(&id) && x.mro.contains(&k));
+                let defined = (0..self.classes.len()).filter(|k| related(*k) && self.classes[*k].vars.iter().any(|v| v.0 == name)).count();
+                if defined > 1 || set.contains(&name) {
+                    self.classes[id].vars[n].2 = true;
+                    self.classes[id].fields.push((name, ty));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The class variable `name` as seen from class `c`: (owner, type, copied into objects).
+    pub(super) fn find_var(&self, c: usize, name: &str) -> Option<(usize, Ty, bool)> {
+        self.classes[c].mro.iter().find_map(|&k| self.classes[k].vars.iter().find(|v| v.0 == name).map(|v| (k, v.1, v.2)))
+    }
+
+    /// `ClassName.name`, when it names a class variable: its global and type.
+    pub(super) fn class_attr(&mut self, b: &Body, a: &ast::ExprAttribute) -> Option<(String, Ty, bool)> {
+        let class = dotted(&a.value)?;
+        if b.local_names.contains(&class) {
+            return None;
+        }
+        let ty = self.named_type(b.m, &class)?;
+        let K::Class(c) = self.t.kind(ty) else { return None };
+        let (owner, _, copied) = self.find_var(c, a.attr.as_str())?;
+        let (m, class) = (self.classes[owner].module, self.classes[owner].name.clone());
+        let (slot, _, ty) = self.global(m, &format!("{class}__{}", a.attr));
+        Some((slot, ty, copied))
     }
 
     /// Python's method resolution order (C3).

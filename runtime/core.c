@@ -218,6 +218,11 @@ i64 py_find(const Str *hay, const Str *needle) {
     for (i64 i = 0; i + needle->len <= hay->len; i++) if (at(hay, i, needle)) return i;
     return -1;
 }
+i64 py_index_of(const Str *hay, const Str *needle, const char *file, int line) {
+    i64 i = py_find(hay, needle);
+    if (i < 0) py_fail("ValueError", "substring not found", file, line);
+    return i;
+}
 i64 py_rfind(const Str *hay, const Str *needle) {
     for (i64 i = hay->len - needle->len; i >= 0; i--) if (at(hay, i, needle)) return i;
     return -1;

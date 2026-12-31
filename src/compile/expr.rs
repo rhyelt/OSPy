@@ -82,6 +82,9 @@ impl<'a> Compiler<'a> {
                 Ok(self.value(b, STR, format!("py_type({slot}, &{d}, 0, {place})")))
             }
             Expr::Attribute(a) => {
+                if let Some((slot, ty, _)) = self.class_attr(b, a) {
+                    return Ok(self.value(b, ty, slot));
+                }
                 let module = dotted(&a.value).and_then(|d| self.resolve_module(b, &d)).and_then(|f| self.module_index(&f));
                 if let Some(t) = module {
                     let cname = format!("f{t}_{}", a.attr);
@@ -349,10 +352,18 @@ impl<'a> Compiler<'a> {
                 for part in &j.values {
                     let piece = match part {
                         Expr::FormattedValue(f) => {
-                            if f.conversion != ast::ConversionFlag::None {
-                                return Err(self.err(m, e, "SyntaxError", "`!r` and `!s` are not supported yet"));
-                            }
                             let mut v = self.raw(b, &f.value)?;
+                            match f.conversion {
+                                ast::ConversionFlag::None => {}
+                                ast::ConversionFlag::Str => v = self.to_str(b, e, v)?,
+                                ast::ConversionFlag::Repr => {
+                                    let d = self.desc(v.ty);
+                                    let slot = self.slot(&v);
+                                    let place = self.place(m, &*f.value);
+                                    v = self.value(b, STR, format!("py_show({slot}, &{d}, {place})"));
+                                }
+                                ast::ConversionFlag::Ascii => return Err(self.err(m, e, "SyntaxError", "`!a` is not supported")),
+                            }
                             if f.format_spec.is_some() {
                                 v = self.unwrap(b, e, v);
                             }
@@ -377,6 +388,11 @@ impl<'a> Compiler<'a> {
                 self.joined(b, e, pieces)
             }
             Expr::Call(c) => self.call(b, e, c),
+            Expr::NamedExpr(n) => {
+                let v = self.raw(b, &n.value)?;
+                self.assign(b, &n.target, v)?;
+                self.raw(b, &load(&n.target))
+            }
             _ => Err(self.err(m, e, "SyntaxError", "this expression is not supported yet")),
         }
     }

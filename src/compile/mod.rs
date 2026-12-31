@@ -68,6 +68,9 @@ struct Class {
     /// This class and its ancestors, in the order methods are looked up.
     mro: Vec<usize>,
     family: std::rc::Rc<[usize]>,
+    /// Variables of the class itself, held in a global. One that objects set, or
+    /// that the family defines more than once, is copied into each new object.
+    vars: Vec<(String, Ty, bool)>,
     /// Methods defined in this class itself: name to C name.
     methods: BTreeMap<String, String>,
 }
@@ -291,6 +294,9 @@ impl<'a> Compiler<'a> {
                     }
                     Stmt::ClassDef(c) => {
                         for s in &c.body {
+                            if let Stmt::Assign(_) | Stmt::AnnAssign(_) = s {
+                                self.class_body(&mut top, c.name.as_str(), s)?;
+                            }
                             if let Stmt::FunctionDef(f) = s {
                                 let cname = method(m, c.name.as_str(), f.name.as_str());
                                 self.set_defaults(&mut top, &cname, f)?;

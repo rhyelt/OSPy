@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// A name being stored into, read back.
+pub(super) fn load(e: &Expr) -> Expr {
+    let mut e = e.clone();
+    if let Expr::Name(n) = &mut e {
+        n.ctx = ast::ExprContext::Load;
+    }
+    e
+}
+
 /// Calls `go` on each expression directly inside `e`.
 pub(super) fn children(e: &Expr, go: &mut dyn FnMut(&Expr)) {
     match e {
@@ -27,6 +36,10 @@ pub(super) fn children(e: &Expr, go: &mut dyn FnMut(&Expr)) {
         }
         Expr::Attribute(a) => go(&a.value),
         Expr::Starred(s) => go(&s.value),
+        Expr::NamedExpr(n) => {
+            go(&n.target);
+            go(&n.value);
+        }
         Expr::Subscript(s) => {
             go(&s.value);
             go(&s.slice);
@@ -198,7 +211,15 @@ pub(super) fn target_names(e: &Expr, out: &mut HashSet<String>) {
 pub(super) fn local_names(body: &[Stmt]) -> HashSet<String> {
     let mut locals = HashSet::new();
     let mut global = HashSet::new();
+    fn walruses(e: &Expr, out: &mut HashSet<String>) {
+        if let Expr::NamedExpr(n) = e {
+            target_names(&n.target, out);
+        }
+        children(e, &mut |x| walruses(x, out));
+    }
+    walk(body, &mut |s| expressions(s, &mut |e| walruses(e, &mut locals)));
     walk(body, &mut |s| match s {
+        Stmt::Delete(d) => d.targets.iter().for_each(|t| target_names(t, &mut locals)),
         Stmt::Assign(a) => a.targets.iter().for_each(|t| target_names(t, &mut locals)),
         Stmt::AnnAssign(a) => target_names(&a.target, &mut locals),
         Stmt::AugAssign(a) => target_names(&a.target, &mut locals),

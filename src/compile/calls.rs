@@ -170,6 +170,16 @@ impl<'a> Compiler<'a> {
         let obj = self.value(b, ty, format!("py_alloc(sizeof(struct C{class}), {place})"));
         let d = self.desc(ty);
         b.line(format!("({})->desc = &{d};", obj.c));
+        // The nearest definition is stored last, so it is the one that stays.
+        for k in self.classes[class].mro.clone().into_iter().rev() {
+            for (var, _, copied) in self.classes[k].vars.clone() {
+                if copied {
+                    let (m, owner) = (self.classes[k].module, self.classes[k].name.clone());
+                    let (slot, ..) = self.global(m, &format!("{owner}__{var}"));
+                    b.line(format!("((struct C{class} *){})->a_{var} = {slot};", obj.c));
+                }
+            }
+        }
         let name = self.classes[class].name.clone();
         if let Some(init) = self.find_method(class, "__init__") {
             self.invoke(b, e, c, &init, &name, Some(obj.clone()))?;

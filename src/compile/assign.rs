@@ -185,6 +185,16 @@ impl<'a> Compiler<'a> {
     /// `obj.field` for a class instance; new fields appear when `self.x` is assigned.
     pub(super) fn field(&mut self, b: &mut Body, node: &impl Ranged, c: usize, obj: &str, name: &str, store: bool) -> Result<(String, Ty)> {
         let found = self.classes[c].family.iter().find_map(|&k| self.classes[k].fields.iter().find(|f| f.0 == name).map(|f| f.1));
+        let shared = self.find_var(c, name).or_else(|| self.classes[c].family.iter().find_map(|&k| self.find_var(k, name)));
+        if let (None, Some((owner, _, false))) = (found, shared) {
+            let (m, class) = (self.classes[owner].module, self.classes[owner].name.clone());
+            let (slot, _, ty) = self.global(m, &format!("{class}__{name}"));
+            if obj == "v_self" {
+                return Ok((slot, ty));
+            }
+            let checked = self.not_none(b, node, obj, name);
+            return Ok((format!("(*((void){checked}, &{slot}))"), ty));
+        }
         let ty = match found {
             Some(ty) => ty,
             None if store || !self.strict => {
@@ -237,6 +247,14 @@ impl<'a> Compiler<'a> {
                 b.line(format!("{slot} = {}; {flag} = 1;", v.c));
             }
             Expr::Attribute(a) => {
+                if let Some((slot, ty, copied)) = self.class_attr(b, a) {
+                    if copied {
+                        return Err(self.err(m, target, "TypeError", format!("objects have their own `{}`, so it cannot be changed through the class", a.attr)));
+                    }
+                    let v = self.coerce(b, target, v, ty)?;
+                    b.line(format!("{slot} = {};", v.c));
+                    return Ok(());
+                }
                 let module = dotted(&a.value).and_then(|d| self.resolve_module(b, &d)).and_then(|f| self.module_index(&f));
                 if let Some(t) = module {
                     let (slot, flag, ty) = self.global(t, a.attr.as_str());
@@ -434,7 +452,7 @@ impl<'a> Compiler<'a> {
                 }
                 Ok(())
             }
-            Expr::Attribute(x) if dotted(&x.value).and_then(|d| self.resolve_module(b, &d)).is_none() => {
+            Expr::Attribute(x) if dotted(&x.value).and_then(|d| self.resolve_module(b, &d)).is_none() && self.class_attr(b, x).is_none() => {
                 let obj = self.expr(b, &x.value)?;
                 let K::Class(c) = self.kind(b, target, obj.ty)? else {
                     return match self.kind(b, target, obj.ty)? {

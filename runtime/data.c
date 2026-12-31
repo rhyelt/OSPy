@@ -16,19 +16,32 @@ static i64 pos(const List *l, i64 i, const char *file, int line) {
     return i;
 }
 void py_set(List *l, i64 i, u64 v, const char *file, int line) { l->items[pos(l, i, file, line)] = v; forget(l); }
+/* Room for `n` items in one block: growing by doubling would leave large dead ones behind. */
+static void reserve(List *l, i64 n, const char *file, int line) {
+    if (n <= l->cap) return;
+    if (n < l->cap * 2) n = l->cap * 2;
+    u64 *items = py_alloc(n * 8, file, line);
+    for (i64 i = 0; i < l->len; i++) items[i] = l->items[i];
+    l->items = items; l->cap = n;
+}
 void py_extend(List *l, const List *more, const char *file, int line) {
     i64 n = more->len;
+    reserve(l, l->len + n, file, line);
     for (i64 i = 0; i < n; i++) py_append(l, more->items[i], file, line);
 }
 List *py_list_concat(const List *a, const List *b, const char *file, int line) {
     List *r = py_list(file, line);
+    reserve(r, a->len + b->len, file, line);
     py_extend(r, a, file, line);
     py_extend(r, b, file, line);
     return r;
 }
 List *py_list_repeat(const List *a, i64 n, const char *file, int line) {
     List *r = py_list(file, line);
-    for (i64 i = 0; i < n && a->len; i++) py_extend(r, a, file, line);
+    if (n <= 0 || !a->len) return r;
+    if (n > (1LL << 40) / a->len) py_fail("MemoryError", "out of memory", file, line);
+    reserve(r, n * a->len, file, line);
+    for (i64 i = 0; i < n; i++) py_extend(r, a, file, line);
     return r;
 }
 u64 py_pop_at(List *l, i64 i, const char *file, int line) {
@@ -206,6 +219,12 @@ void py_dict_set(Dict *m, u64 k, u64 v, const Desc *kd, const char *file, int li
     i64 i = py_find_hashed((List *)&m->keys, k, kd);
     if (i >= 0) m->vals.items[i] = v;
     else { py_append(&m->keys, k, file, line); py_append(&m->vals, v, file, line); }
+}
+u64 py_dict_setdefault(Dict *m, u64 k, u64 other, const Desc *kd, const char *file, int line) {
+    i64 i = py_find_hashed((List *)&m->keys, k, kd);
+    if (i >= 0) return m->vals.items[i];
+    py_dict_set(m, k, other, kd, file, line);
+    return other;
 }
 u64 py_dict_get(const Dict *m, u64 k, const Desc *kd, const char *file, int line) {
     i64 i = py_find_hashed((List *)&m->keys, k, kd);

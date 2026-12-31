@@ -50,7 +50,7 @@ impl<'a> Compiler<'a> {
         let m = b.m;
         match s {
             Stmt::Pass(_) | Stmt::Global(_) | Stmt::Nonlocal(_) => {}
-            Stmt::FunctionDef(f) if b.func.is_some() => self.nested(b, s, f)?,
+            Stmt::FunctionDef(f) => self.nested(b, s, f)?,
             Stmt::Expr(e) if matches!(*e.value, Expr::Yield(_) | Expr::YieldFrom(_)) => {
                 let Some(elem) = b.yields else {
                     return Err(self.err(m, s, "SyntaxError", "`yield` belongs inside a function"));
@@ -112,8 +112,15 @@ impl<'a> Compiler<'a> {
             Stmt::AugAssign(a) => self.aug_assign(b, a)?,
             Stmt::Delete(d) => {
                 for t in &d.targets {
+                    if let Expr::Name(n) = t {
+                        let place = self.place(m, s);
+                        let (slot, flag, _) = self.variable(b, t, n.id.as_str())?;
+                        b.line(format!("py_need({flag}, \"name '{}' is not defined\", {place});", n.id));
+                        b.line(format!("{slot} = 0; {flag} = 0;"));
+                        continue;
+                    }
                     let Expr::Subscript(x) = t else {
-                        return Err(self.err(m, s, "SyntaxError", "only `del container[key]` is supported"));
+                        return Err(self.err(m, s, "SyntaxError", "`del` works on a name or `container[key]`"));
                     };
                     let c = self.expr(b, &x.value)?;
                     let i = self.expr(b, &x.slice)?;
@@ -247,7 +254,7 @@ impl<'a> Compiler<'a> {
                 }
             }
             Stmt::ClassDef(c) if self.errors.contains_key(c.name.as_str()) => {}
-            Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {
+            Stmt::ClassDef(_) => {
                 return Err(self.err(m, s, "SyntaxError", "define this at the top level of a file, not inside a block"))
             }
             _ => return Err(self.err(m, s, "SyntaxError", "this statement is not supported yet")),
@@ -371,6 +378,13 @@ impl<'a> Compiler<'a> {
             return Err(self.err(b.m, s, "TypeError", "write `raise SomeError(\"message\")`"));
         }
         let msg = match args.first() {
+            // Like Python, a KeyError shows its value quoted.
+            Some(e) if self.is_key_error(&name) => {
+                let v = self.expr(b, e)?;
+                let d = self.desc(v.ty);
+                let slot = self.slot(&v);
+                self.value(b, STR, format!("py_show({slot}, &{d}, {place})"))
+            }
             Some(e) => {
                 let v = self.expr(b, e)?;
                 self.to_str(b, e, v)?
@@ -379,6 +393,19 @@ impl<'a> Compiler<'a> {
         };
         b.line(format!("py_raise({}, {}, {place});", c_string(&name), msg.c));
         Ok(())
+    }
+
+    /// KeyError itself, or a class made from it.
+    fn is_key_error(&self, name: &str) -> bool {
+        let mut at = name;
+        for _ in 0..=self.errors.len() {
+            if at == "KeyError" {
+                return true;
+            }
+            let Some(parent) = self.errors.get(at) else { break };
+            at = parent;
+        }
+        false
     }
 
     pub(super) fn top_level_only(&self, b: &Body, s: &Stmt) -> Result<()> {

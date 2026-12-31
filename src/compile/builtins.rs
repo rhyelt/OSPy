@@ -34,6 +34,27 @@ impl<'a> Compiler<'a> {
             }
             return Ok(val("0", NONE));
         }
+        // A `range` that is kept or passed on, rather than looped over, is made into a list.
+        if name == "range" {
+            let key = self.scoped(b, e, "range");
+            let (list, elem) = self.new_list(b, e, key, false);
+            let item = self.open_loop(b, e)?;
+            self.push(b, e, e, &list.c, item[0].clone(), elem, false)?;
+            b.line("}".into());
+            return Ok(list);
+        }
+
+        // `zip(..)` passed on rather than looped over: the list of its pairs.
+        if name == "zip" && c.args.len() == 2 && c.keywords.is_empty() {
+            let range = e.range();
+            let pair = |ctx: ast::ExprContext| -> Expr {
+                let elts = ["__a", "__b"].map(|n| ast::ExprName { range, id: n.into(), ctx }.into()).to_vec();
+                ast::ExprTuple { range, elts, ctx }.into()
+            };
+            let each = ast::Comprehension { range: Default::default(), target: pair(ast::ExprContext::Store), iter: e.clone(), ifs: Vec::new(), is_async: false };
+            let list: Expr = ast::ExprListComp { range, elt: Box::new(pair(ast::ExprContext::Load)), generators: vec![each] }.into();
+            return self.raw(b, &list);
+        }
 
         let mut reverse = "0".to_string();
         let mut by = None;
@@ -86,9 +107,29 @@ impl<'a> Compiler<'a> {
                 Expr::Tuple(t) => t.elts.iter().collect(),
                 other => vec![other],
             };
-            let K::Class(_) = self.kind(b, e, v.ty)? else {
-                return Ok(val("0", BOOL));
-            };
+            let kind = self.kind(b, e, v.ty)?;
+            if !matches!(kind, K::Class(_)) {
+                // Any other value's type is settled here; only a None has to be looked for.
+                let (kind, test) = match kind {
+                    K::Opt(inner) => (self.t.kind(inner), format!("({} != 0)", v.c)),
+                    other => (other, "1".into()),
+                };
+                if matches!(kind, K::Var) {
+                    return Ok(val("0", BOOL));
+                }
+                let is = wanted.iter().any(|w| match dotted(w).as_deref() {
+                    Some("int") => matches!(kind, K::Int | K::Bool),
+                    Some("bool") => matches!(kind, K::Bool),
+                    Some("float") => matches!(kind, K::Float),
+                    Some("str") => matches!(kind, K::Str),
+                    Some("list") => matches!(kind, K::List(_)),
+                    Some("dict") => matches!(kind, K::Dict(..)),
+                    Some("set") => matches!(kind, K::Set(_)),
+                    Some("tuple") => matches!(kind, K::Tuple(_)),
+                    _ => false,
+                });
+                return Ok(self.value(b, BOOL, if is { test } else { "0".into() }));
+            }
             let mut tests = vec!["0".to_string()];
             for w in wanted {
                 let K::Class(k) = dotted(w).and_then(|n| self.named_type(m, &n)).map_or(K::Var, |t| self.t.kind(t)) else {

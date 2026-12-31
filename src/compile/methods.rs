@@ -130,6 +130,11 @@ impl<'a> Compiler<'a> {
                 _ => Err(bad(self)),
             },
             K::Str if name == "join" && args.len() == 1 => {
+                // Anything that can be looped over will do, as long as it gives strings.
+                let mut args = args;
+                if matches!(self.t.kind(args[0].ty), K::Str | K::Set(_) | K::Tuple(_) | K::Dict(..) | K::Gen(_)) {
+                    args[0] = self.collect(b, &c.args[0], args[0].clone())?;
+                }
                 let list = self.t.keyed("list[str]".into(), K::List(STR));
                 self.unify(m, e, list, args[0].ty)?;
                 Ok(self.value(b, STR, format!("py_join({o}, {}, {place})", args[0].c)))
@@ -150,6 +155,7 @@ impl<'a> Compiler<'a> {
                     ("replace", 3) => (STR, format!("py_replace_some({o}, {a}, {}, {}, {place})", args[1].c, args[2].c)),
                     ("find", 1) => (INT, format!("py_find({o}, {a})")),
                     ("rfind", 1) => (INT, format!("py_rfind({o}, {a})")),
+                    ("index", 1) => (INT, format!("py_index_of({o}, {a}, {place})")),
                     ("count", 1) => (INT, format!("py_count({o}, {a})")),
                     ("startswith", 1) => (BOOL, format!("py_startswith({o}, {a})")),
                     ("endswith", 1) => (BOOL, format!("py_endswith({o}, {a})")),
@@ -291,6 +297,13 @@ impl<'a> Compiler<'a> {
                         let other = self.coerce(b, e, args[1].clone(), x)?;
                         let (key, other) = (self.slot(&key), self.slot(&other));
                         let raw = self.unslot(&format!("py_dict_get_or({o}, {key}, {other}, &{kd})"), x);
+                        Ok(self.value(b, x, raw))
+                    }
+                    ("setdefault", 2) => {
+                        let key = self.coerce(b, e, args[0].clone(), k)?;
+                        let other = self.coerce(b, e, args[1].clone(), x)?;
+                        let (key, other) = (self.slot(&key), self.slot(&other));
+                        let raw = self.unslot(&format!("py_dict_setdefault({o}, {key}, {other}, &{kd}, {place})"), x);
                         Ok(self.value(b, x, raw))
                     }
                     ("pop", 1) => {
