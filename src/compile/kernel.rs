@@ -11,7 +11,7 @@ impl<'a> Compiler<'a> {
             return Ok(none);
         }
         // These two need the whole disk machinery in the build.
-        if path == "kernel.os.install" || path == "kernel.os.installed" {
+        if path == "kernel.os.install" || path == "kernel.os.installed" || path == "kernel.os.grub_entry" {
             self.uses.insert("install");
         }
         if path == "kernel.tasks.spawn" {
@@ -89,7 +89,8 @@ impl<'a> Compiler<'a> {
 const TABLE: &str = "\
 os.shutdown
 os.reboot
-os.install erase:b=0
+os.install erase:b=0 alongside:b=0 bootloader:b=1
+os.grub_entry >s
 os.installed >b
 time.now >s
 time.time >i

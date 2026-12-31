@@ -6,6 +6,7 @@ static volatile u16 *VGA = (volatile u16 *)0xB8000;
 Framebuffer framebuffer;
 u32 acpi_rsdt, py_volume, py_volume_end;
 int py_uefi;
+u64 py_efi_system;
 static int row, col, ink = 7, paper = 0;
 /* The cursor shows only while input() waits, or after screen.cursor(True). */
 static int cursor_on, typing;
@@ -76,6 +77,7 @@ static void find_screen(void) {
         }
         if (tag[0] == 3 && !py_volume) py_volume = tag[2], py_volume_end = tag[3];
         if (tag[0] == 11 || tag[0] == 12) py_uefi = 1; /* the firmware's table */
+        if (tag[0] == 12) py_efi_system = tag[2] | (u64)tag[3] << 32;
         /* A copy of the ACPI root pointer, old or new style. */
         if (tag[0] == 14 || tag[0] == 15) acpi_rsdt = tag[2 + 4];
         at += (tag[1] + 7) & ~7u;

@@ -1,139 +1,92 @@
-/* kernel.filesys (fat32): files on the first ATA disk, or in memory on a CD that can install itself. */
+/* kernel.filesys (fat32): files on a disk, or in memory on a CD that can install itself. */
 #include "x86_io.h"
 void *memcpy(void *, const void *, __SIZE_TYPE__);
 
 static u32 info_sector;
 static u32 fat_start, data_start, root_cluster, per_cluster, fat_size, fats, clusters;
 static int mounted;
-static u8 *volume;          /* a whole disk in memory, used instead of the real one */
-static u32 volume_sectors;
-static u32 partition;       /* where the file system starts */
+Source fs_source;
 
-static int wait_disk(int data) {
-    for (int i = 0; i < 1000000; i++) {
-        u8 s = inb(0x1F7);
-        if (s == 0xFF || (s & 0x21)) return 0;
-        if (!(s & 0x80) && (!data || (s & 8))) return 1;
-    }
-    return 0;
-}
-
-static void command(u32 lba, u32 count, u8 code) {
-    outb(0x1F6, 0xE0 | ((lba >> 24) & 15));
-    outb(0x1F2, count);
-    outb(0x1F3, lba); outb(0x1F4, lba >> 8); outb(0x1F5, lba >> 16);
-    outb(0x1F7, code);
-}
-
-/* With a bus-mastering controller the card moves a whole run of sectors itself.
-   It goes through one buffer. A single piece may not cross a 64 KiB boundary, so
-   the buffer is handed over in two parts. */
-__attribute__((section(".heap"), aligned(4096))) static u8 bounce[65536];
-static struct { u32 addr, size_and_end; } prd[2] __attribute__((aligned(16)));
-static u16 dma; /* the controller's ports, or 0 */
-
-static void dma_init(void) {
-    for (u32 a = 0x80000000; a < 0x80000000 + (32 << 11); a += 0x100) {
-        if (pci_read(a, 8) >> 16 != 0x0101) continue; /* class: IDE */
-        u32 bar = pci_read(a, 0x20);
-        if (!(bar & 1)) continue;
-        u32 config = pci_read(a, 4);
-        outl(0xCF8, a | 4);
-        outl(0xCFC, (config & 0xFFFF) | 5);
-        dma = bar & ~3;
-        return;
-    }
-}
-
-static int transfer_dma(u32 lba, u32 count, u8 *data, int writing) {
-    u32 bytes = count * 512;
-    u8 direction = writing ? 0 : 8;
-    if (writing) memcpy(bounce, data, bytes);
-    u32 at = (u32)(__UINTPTR_TYPE__)bounce, first = 0x10000 - (at & 0xFFFF);
-    if (first > bytes) first = bytes;
-    /* A size of 0 means 64 KiB; the top bit marks the last part. */
-    prd[0].addr = at;
-    prd[0].size_and_end = (first & 0xFFFF) | (first == bytes ? 0x80000000 : 0);
-    prd[1].addr = at + first;
-    prd[1].size_and_end = ((bytes - first) & 0xFFFF) | 0x80000000;
-    outb(dma, 0);
-    outl(dma + 4, (u32)(__UINTPTR_TYPE__)prd);
-    outb(dma + 2, inb(dma + 2) | 6); /* clear "done" and "error" */
-    outb(dma, direction);
-    command(lba, count, writing ? 0xCA : 0xC8);
-    __asm__ volatile("" : : : "memory");
-    outb(dma, direction | 1);
-    u8 state = 0;
-    for (u64 end = hw_us() + 5000000; !(state & 6) && hw_us() < end;) state = inb(dma + 2);
-    outb(dma, 0);
-    if ((state & 2) || !(state & 4) || !wait_disk(0)) return 0;
-    __asm__ volatile("" : : : "memory");
-    if (!writing) memcpy(data, bounce, bytes);
-    return 1;
-}
-
-static int disk_transfer(u32 lba, u32 count, u8 *data, int writing) {
-    if (!wait_disk(0)) return 0;
-    if (dma) {
-        if (transfer_dma(lba, count, data, writing)) return 1;
-        dma = 0; /* not this disk: carry on the slow way */
-        if (!wait_disk(0)) return 0;
-    }
-    command(lba, count, writing ? 0x30 : 0x20);
-    for (u32 s = 0; s < count; s++, data += 512) {
-        if (!wait_disk(1)) return 0;
-        if (writing) outsw(0x1F0, data, 256);
-        else insw(0x1F0, data, 256);
-    }
-    return !writing || wait_disk(0);
-}
 /* Sectors of the file system. */
 static int transfer(u32 lba, u32 count, u8 *data, int writing) {
-    lba += partition;
-    if (!volume) return disk_transfer(lba, count, data, writing);
-    if (lba > volume_sectors || count > volume_sectors - lba) return 0;
-    u8 *at = volume + (u64)lba * 512;
-    memcpy(writing ? at : data, writing ? data : at, count * 512);
+    u64 at = fs_source.start + lba;
+    if (lba >= fs_source.length || count > fs_source.length - lba) return 0;
+    if (!fs_source.memory) return disk_io(fs_source.disk, at, count, data, writing);
+    if (at + count > fs_source.sectors) return 0;
+    u8 *there = fs_source.memory + at * 512;
+    memcpy(writing ? there : data, writing ? data : there, count * 512);
     return 1;
 }
 static int read_sector(u32 lba, u8 *out) { return transfer(lba, 1, out, 0); }
 static int write_sector(u32 lba, const u8 *in) { return transfer(lba, 1, (u8 *)in, 1); }
-static void flush_disk(void) { outb(0x1F7, 0xE7); wait_disk(0); }
+static void flush_disk(void) { if (!fs_source.memory) disk_flush(fs_source.disk); }
 
 /* One sector of the allocation table is kept in memory; chains are read from it. */
 static u8 table[512];
 static u32 table_at;
 static int table_dirty;
 static int table_flush(void);
+static u32 free_hint = 2;
 
 static u32 le16(const u8 *p) { return p[0] | p[1] << 8; }
 static u32 le32(const u8 *p) { return le16(p) | le16(p + 2) << 16; }
 
-void fs_init(void) {
+int fs_mount(Source source) {
     u8 b[512];
-    dma_init();
-    if (py_volume) {
-        volume = (u8 *)(__UINTPTR_TYPE__)py_volume;
-        volume_sectors = (py_volume_end - py_volume) / 512;
-    }
-    if (!read_sector(0, b) || le16(b + 510) != 0xAA55) return;
-    if (le16(b + 11) != 512 && b[450] == 0x0C) { /* a partition table: the files are in the first partition */
-        partition = le32(b + 454);
-        if (!read_sector(0, b)) return;
-    }
-    if (le16(b + 510) != 0xAA55 || le16(b + 11) != 512) return;
-    per_cluster = b[13];
-    fat_start = le16(b + 14);
-    fats = b[16];
-    fat_size = le32(b + 36);
-    data_start = fat_start + fats * fat_size;
-    clusters = per_cluster ? (le32(b + 32) - data_start) / per_cluster : 0;
-    root_cluster = le32(b + 44);
-    info_sector = le16(b + 48);
-    mounted = per_cluster != 0;
+    table_flush();
+    fs_source = source;
+    mounted = 0;
+    table_at = 0;
+    if (!read_sector(0, b) || le16(b + 510) != 0xAA55 || le16(b + 11) != 512 || le16(b + 22)) return 0; /* FAT32 */
+    /* A damaged disk must give an error, so every number here is checked before use. */
+    u32 size = b[13], total = le32(b + 32), at = le16(b + 14), copies = b[16], each = le32(b + 36), root = le32(b + 44);
+    u64 data = at + (u64)copies * each;
+    if (!size || (size & (size - 1)) || !at || !copies || copies > 2 || !each || total > fs_source.length || data >= total) return 0;
+    u32 count = (total - (u32)data) / size;
+    if (count > (u64)each * 128 - 2) count = (u64)each * 128 - 2;
+    if (!count || count > 0x0FFFFFF0 || root < 2 || root - 2 >= count) return 0;
+    per_cluster = size;
+    fat_start = at;
+    fats = copies;
+    fat_size = each;
+    data_start = data;
+    clusters = count;
+    root_cluster = root;
+    info_sector = le16(b + 48) < at ? le16(b + 48) : 0;
+    free_hint = 2;
+    return mounted = 1;
 }
 
+/* A partition the build made carries the label "OSPY". */
+int fs_is_ours(int disk, u64 start) {
+    u8 b[512];
+    static const char label[] = "OSPY       ";
+    if (!disk_io(disk, start, 1, b, 0) || le16(b + 510) != 0xAA55) return 0;
+    for (int i = 0; i < 11; i++)
+        if (b[71 + i] != label[i]) return 0;
+    return 1;
+}
+
+/* An install CD's image, else an installed partition, else a disk that is all one file system. */
+void fs_init(void) {
+    if (py_volume) {
+        u8 *image = (u8 *)(__UINTPTR_TYPE__)py_volume;
+        fs_mount((Source){image, (py_volume_end - py_volume) / 512, 0, le32(image + 454), le32(image + 458)});
+        return;
+    }
+    static Part parts[128];
+    for (int d = 0; d < disk_count(); d++) {
+        int n = disk_partitions(d, parts, 128);
+        for (int i = 0; i < n; i++)
+            if (fs_is_ours(d, parts[i].start)) { fs_mount((Source){0, 0, d, parts[i].start, parts[i].sectors}); return; }
+    }
+    for (int d = 0; d < disk_count(); d++)
+        if (fs_mount((Source){0, 0, d, 0, disk_sectors(d)})) return;
+}
+
+static int valid(u32 c) { return c >= 2 && c - 2 < clusters; }
 static u32 *entry_for(u32 c, const char *file, int line) {
+    if (!valid(c)) py_fail("OSError", "the file system is damaged", file, line);
     u32 lba = fat_start + c / 128;
     if (lba != table_at) {
         if (!table_flush() || !read_sector(lba, table)) py_fail("OSError", "disk read failed", file, line);
@@ -141,7 +94,11 @@ static u32 *entry_for(u32 c, const char *file, int line) {
     }
     return (u32 *)table + c % 128;
 }
-static u32 next_cluster(u32 c, const char *file, int line) { return *entry_for(c, file, line) & 0x0FFFFFFF; }
+/* The cluster after c; a number that cannot be one ends the chain. */
+static u32 next_cluster(u32 c, const char *file, int line) {
+    u32 next = *entry_for(c, file, line) & 0x0FFFFFFF;
+    return next && !valid(next) ? 0x0FFFFFFF : next;
+}
 
 static char lower(char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
@@ -159,9 +116,9 @@ static void read_or_fail(u32 lba, u8 *b, const char *file, int line) {
 static void write_or_fail(u32 lba, const u8 *b, const char *file, int line) {
     if (!write_sector(lba, b)) io_fail(file, line);
 }
-static u32 sector_of(u32 cluster, u32 s) { return data_start + (cluster - 2) * per_cluster + s; }
+/* A number that is no cluster gives a sector that is refused. */
+static u32 sector_of(u32 cluster, u32 s) { return valid(cluster) ? data_start + (cluster - 2) * per_cluster + s : 0xFFFFFF00; }
 
-static u32 free_hint = 2;
 
 static int table_flush(void) {
     if (!table_dirty) return 1;
@@ -207,7 +164,7 @@ static u32 new_cluster(u32 after, int clear, const char *file, int line) {
 }
 
 static void free_chain(u32 c, const char *file, int line) {
-    while (c >= 2 && c < EOC) {
+    while (valid(c)) {
         u32 next = next_cluster(c, file, line);
         set_fat(c, 0, file, line);
         if (c < free_hint) free_hint = c;
@@ -218,9 +175,10 @@ static void free_chain(u32 c, const char *file, int line) {
 /* Position of the i-th 32-byte entry of a folder; 0 when the folder ends first. */
 static int slot(u32 dir, u32 i, u32 *lba, u32 *off, const char *file, int line) {
     u32 per = per_cluster * 16;
+    if (i >= 65536) return 0; /* a folder holds no more, so this one goes in circles */
     for (; i >= per; i -= per) {
         dir = next_cluster(dir, file, line);
-        if (dir < 2 || dir >= EOC) return 0;
+        if (!valid(dir)) return 0;
     }
     *lba = sector_of(dir, i / 16);
     *off = i % 16 * 32;
@@ -241,6 +199,7 @@ static int next_entry(u32 dir, u32 *i, Entry *out, const char *file, int line) {
     u8 b[512];
     int have_long = 0;
     u32 lba, off, loaded = 0;
+    out->name[260] = 0;
     for (; slot(dir, *i, &lba, &off, file, line); (*i)++) {
         if (lba != loaded) { read_or_fail(lba, b, file, line); loaded = lba; }
         u8 *e = b + off;
@@ -419,9 +378,9 @@ static void create(u32 dir, const char *name, i64 len, int attr, u32 cluster, u3
     for (u32 i = 0;; i++) {
         if (!slot(dir, i, &lba, &off, file, line)) {
             u32 last = dir, next;
-            while ((next = next_cluster(last, file, line)) >= 2 && next < EOC) last = next;
+            for (u32 n = 0; n < clusters && valid(next = next_cluster(last, file, line)); n++) last = next;
             new_cluster(last, 1, file, line);
-            slot(dir, i, &lba, &off, file, line);
+            if (!slot(dir, i, &lba, &off, file, line)) py_fail("OSError", "folder is full", file, line);
         }
         read_or_fail(lba, b, file, line);
         if (b[off] == 0 || b[off] == 0xE5) {
@@ -471,7 +430,7 @@ static void erase(u32 dir, const Entry *entry, const char *file, int line) {
 static void load(u32 cluster, u32 size, u8 *to, const char *file, int line) {
     u32 done = 0;
     u8 b[512];
-    while (done < size && cluster >= 2 && cluster < EOC) {
+    while (done < size && valid(cluster)) {
         u32 first = cluster, run = 1, next = next_cluster(cluster, file, line);
         while (next == first + run && (run + 1) * per_cluster <= 128) next = next_cluster(first + run++, file, line);
         u32 sectors = run * per_cluster, whole = (size - done) / 512;
@@ -693,73 +652,24 @@ const Str *k_fs_cwd(const char *file, int line) { (void)file; (void)line; return
 _Bool k_fs_exists(const Str *path, const char *file, int line) { Place p; walk(path, &p, file, line); return p.found; }
 _Bool k_fs_isdir(const Str *path, const char *file, int line) { Place p; walk(path, &p, file, line); return p.found && p.is_dir; }
 
-/* ----- kernel.os: installing onto the disk ----- */
-/* Waits until the drive at `port` is not busy, and for data if `want` is set. */
-static int wait_cd(u16 port, u8 want) {
-    for (int i = 0; i < 1000000; i++) {
-        u8 s = inb(port + 7);
-        if (s == 0 || s == 0xFF) return 0;
-        if (!(s & 0x80) && ((s & 1) || !want || (s & want))) return !(s & 1);
-    }
-    return 0;
+/* ----- for the installer ----- */
+/* Whether a file of this size, and a few folders for it, will still fit. */
+int fs_room(u64 bytes) {
+    u64 need = bytes / (per_cluster * 512) + 8;
+    for (u32 c = 2; need && c - 2 < clusters; c++)
+        if (!next_cluster(c, "boot", 0)) need--;
+    return !need;
 }
-
-static int packet(u16 port, u8 code, u8 option) {
-    u16 command[6] = {code, 0, option, 0, 0, 0};
-    outb(port + 1, 0); outb(port + 4, 0); outb(port + 5, 8);
-    outb(port + 7, 0xA0);
-    if (!wait_cd(port, 8)) return 0;
-    outsw(port, command, 6);
-    return wait_cd(port, 0);
+void fs_sync(const char *file, int line) { commit(file, line); }
+int fs_exists(const Str *path) {
+    Place p;
+    walk(path, &p, "boot", 0);
+    return p.found;
 }
-
-/* Takes the install CD out, so that the next start is from the disk. */
-static void eject_cd(void) {
-    static u16 identity[256];
-    for (int drive = 0; drive < 4; drive++) {
-        u16 port = drive < 2 ? 0x1F0 : 0x170;
-        outb(port + 6, drive & 1 ? 0xB0 : 0xA0);
-        for (int i = 0; i < 4; i++) inb(port + 7); /* give the drive time to answer */
-        outb(port + 7, 0xA1); /* only CD drives answer this */
-        if (!wait_cd(port, 8)) continue;
-        insw(port, identity, 256);
-        /* A drive reports a changed disc by failing the first command, so try again. */
-        for (int i = 0; i < 3 && !packet(port, 0x1E, 0); i++) {} /* unlock the tray */
-        for (int i = 0; i < 3 && !packet(port, 0x1B, 2); i++) {} /* open it */
-    }
-    outb(0x1F6, 0xE0);
-}
-
-_Bool k_os_installed(const char *file, int line) {
-    (void)file; (void)line;
-    return !volume && partition;
-}
-
-void k_os_install(_Bool erase, const char *file, int line) {
-    static u8 first[512];
-    if (!volume) py_fail("OSError", partition ? "this OS is already installed" : "install from the CD the build made", file, line);
-    if (py_uefi) py_fail("OSError", "installing needs a BIOS boot, not UEFI", file, line);
-    outb(0x1F6, 0xE0);
-    outb(0x1F7, 0xEC); /* identify */
-    u8 status = inb(0x1F7);
-    if (!status || status == 0xFF || !wait_disk(1)) py_fail("OSError", "no hard disk to install on", file, line);
-    static u16 identity[256];
-    insw(0x1F0, identity, 256);
-    /* The partition is bigger than what the CD holds of it. */
-    if ((identity[60] | (u32)identity[61] << 16) < le32(volume + 454) + le32(volume + 458)) py_fail("OSError", "the hard disk is too small", file, line);
-    /* A disk with anything at its start is in use. */
-    for (u32 lba = 0; !erase && lba < 64; lba++) {
-        if (!disk_transfer(lba, 1, first, 0)) py_fail("OSError", "disk read failed", file, line);
-        for (int i = 0; i < 512; i++)
-            if (first[i]) py_fail("OSError", "the disk has data on it; install(erase=True) would destroy all of it", file, line);
-    }
-    if (!table_flush()) py_fail("OSError", "disk write failed", file, line);
-    /* The first sectors go last, so that a disk half written does not look bootable. */
-    for (u32 done = 128; done < volume_sectors + 128; done += 128) {
-        u32 lba = done < volume_sectors ? done : 0;
-        u32 count = volume_sectors - lba < 128 ? volume_sectors - lba : 128;
-        if (!disk_transfer(lba, count, volume + (u64)lba * 512, 1)) py_fail("OSError", "disk write failed", file, line);
-    }
-    flush_disk();
-    eject_cd();
+void fs_make_folder(const Str *path) {
+    if (fs_exists(path)) return;
+    i64 slash = path->len;
+    while (slash && path->data[slash - 1] != '/') slash--;
+    const Str *dir = py_str_new(path->data, slash, "boot", 0);
+    k_fs_mkdir(dir, py_str_new(path->data + slash, path->len - slash, "boot", 0), "boot", 0);
 }

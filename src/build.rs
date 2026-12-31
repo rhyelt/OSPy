@@ -15,7 +15,7 @@ macro_rules! runtime {
 /// The kernel sources are baked into the compiler.
 const RUNTIME: &[(&str, &str)] = runtime![
     "runtime.h", "x86_io.h", "core.c", "mem.c", "data.c", "input.c", "time.c", "tasks.c", "exec.c", "gen.c",
-    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "os.c",
+    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "os.c", "disk.c", "install.c",
     "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S", "arm32_boot.S", "riscv32_boot.S"
 ];
 
@@ -180,6 +180,9 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     }
     // Without a filesystem type, the folder's files live in memory.
     units.push(if on_disk { "filesys.c" } else { "ramfs.c" });
+    if on_disk {
+        units.extend(["disk.c", "install.c"]);
+    }
     if c.uses.contains("input") {
         units.push("input.c");
     }
@@ -354,16 +357,74 @@ fn platform(name: &str) -> Option<PathBuf> {
     ["/usr/lib/grub", "/usr/share/grub2", "/usr/lib/grub2"].iter().map(|d| Path::new(d).join(name)).find(|d| d.is_dir())
 }
 
+/// The boot menu of an installed OS: this OS, then whatever else the disk holds.
+const INSTALLED_MENU: &str = r#"set default=0
+set others=0
+if [ "$grub_platform" = "efi" ]; then
+  insmod efi_gop
+  set gfxpayload=1280x800x32,1024x768x32,auto
+else
+  set gfxpayload=text
+fi
+menuentry "ospy" {
+  search --no-floppy --file --set=root /boot/ospy/menu.cfg
+  multiboot2 /boot/kernel.elf
+}
+for dev in (hd*,*); do
+  for dir in /boot/grub /grub /boot/grub2 /grub2 /@/boot/grub; do
+    if [ -f $dev$dir/grub.cfg ]; then
+      menuentry "Other system ($dir on $dev)" "$dev$dir" {
+        set prefix="$2"
+        configfile "$2/grub.cfg"
+      }
+      set others=1
+    fi
+  done
+  if [ "$grub_platform" = "efi" ]; then
+    if [ -f $dev/EFI/Microsoft/Boot/bootmgfw.efi ]; then
+      menuentry "Windows ($dev)" "$dev" {
+        chainloader $2/EFI/Microsoft/Boot/bootmgfw.efi
+      }
+      set others=1
+    fi
+  elif [ -f $dev/bootmgr ]; then
+    menuentry "Windows ($dev)" {
+      search --no-floppy --file --set=root /bootmgr
+      ntldr /bootmgr
+    }
+    set others=1
+  fi
+done
+if [ $others = 1 ]; then
+  set timeout=5
+else
+  set timeout=0
+fi
+"#;
+
 /// A whole bootable disk as `kernel.os.install()` writes it: GRUB for BIOS, then one
 /// FAT32 partition with the kernel and the OS's files. It travels on the CD, compressed.
 fn disk_image(work: &Path, kernel: &[u8]) -> Result<()> {
     const START: u64 = 2048; // sectors before the partition, where GRUB sits
     let grub_files = platform("i386-pc").ok_or_else(|| fail("installing needs GRUB's i386-pc files"))?;
     let tree = work.join("disk");
-    write(&work.join("installed.cfg"), "set gfxpayload=text\nmultiboot2 /boot/kernel.elf\nboot\n")?;
-    run(grub("grub-mkimage", "grub2-mkimage")
-        .current_dir(work)
-        .args(["-O", "i386-pc", "-c", "installed.cfg", "-p", "(hd0,msdos1)/boot/grub", "-o", "core.img", "biosdisk", "part_msdos", "fat", "multiboot2", "normal"]))?;
+    // GRUB on the disk looks for its menu, so it boots from any partition.
+    write(&work.join("installed.cfg"), "search --no-floppy --file --set=root /boot/ospy/menu.cfg\nset prefix=($root)/boot/grub\nconfigfile ($root)/boot/ospy/menu.cfg\n")?;
+    // What it needs to start this OS, and to find and start the others on the disk.
+    const MODULES: [&str; 18] = ["regexp", "echo", "linux", "gzio", "part_msdos", "part_gpt", "fat", "ext2", "btrfs", "xfs", "ntfs", "search", "search_fs_file", "configfile", "normal", "multiboot2", "test", "chain"];
+    let image_of = |format: &str, out: &str, extra: &[&str]| -> Result<()> {
+        run(grub("grub-mkimage", "grub2-mkimage")
+            .current_dir(work)
+            .args(["-O", format, "-c", "installed.cfg", "-p", "/boot/grub", "-o", out])
+            .args(MODULES)
+            .args(extra))?;
+        Ok(())
+    };
+    image_of("i386-pc", "core.img", &["biosdisk", "ntldr"])?;
+    let uefi = platform("x86_64-efi").is_some();
+    if uefi {
+        image_of("x86_64-efi", "disk.efi", &["efi_gop"])?;
+    }
     let core = fs::read(work.join("core.img")).map_err(io(work))?;
     let boot = fs::read(grub_files.join("boot.img")).map_err(io(&grub_files))?;
     if boot.len() < 440 || core.len() as u64 > (START - 1) * 512 {
@@ -386,7 +447,7 @@ fn disk_image(work: &Path, kernel: &[u8]) -> Result<()> {
     drop(file);
     let mut target = path.clone().into_os_string();
     target.push(format!("@@{}", START * 512));
-    run(Command::new("mformat").arg("-i").arg(&target).args(["-F", "-c", "1", "-T"]).arg((sectors - START).to_string()).arg("::"))?;
+    run(Command::new("mformat").arg("-i").arg(&target).args(["-F", "-c", "1", "-v", "OSPY", "-T"]).arg((sectors - START).to_string()).arg("::"))?;
     copy_tree(work, &target)?;
     let elf = work.join("kernel.copy");
     write(&elf, kernel)?;
@@ -394,6 +455,19 @@ fn disk_image(work: &Path, kernel: &[u8]) -> Result<()> {
         run(Command::new("mmd").arg("-i").arg(&target).arg("::/boot"))?;
     }
     run(Command::new("mcopy").arg("-i").arg(&target).arg("-o").arg(&elf).arg("::/boot/kernel.elf"))?;
+    let mut put = |folders: &[&str], from: &Path, to: &str| -> Result<()> {
+        for folder in folders {
+            // It may be there already, from the OS's own files.
+            let _ = Command::new("mmd").arg("-i").arg(&target).args(["-D", "s", folder]).output();
+        }
+        run(Command::new("mcopy").arg("-i").arg(&target).arg("-o").arg(from).arg(to))?;
+        Ok(())
+    };
+    write(&work.join("menu.cfg"), INSTALLED_MENU)?;
+    put(&["::/boot/ospy"], &work.join("menu.cfg"), "::/boot/ospy/menu.cfg")?;
+    if uefi {
+        put(&["::/EFI", "::/EFI/BOOT"], &work.join("disk.efi"), "::/EFI/BOOT/BOOTX64.EFI")?;
+    }
     // The CD's copy is held in memory while installing, so it ends where the files do
     // (and a little room to write in). The rest of the partition is free space.
     let image = fs::read(&path).map_err(io(&path))?;

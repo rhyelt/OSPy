@@ -17,32 +17,51 @@ runs, `finally` blocks included.
 
 x86 uses ACPI. If a machine cannot be switched off, it says it is safe to turn off and halts.
 
-### Installing onto a disk (x86, BIOS boot)
+### Installing onto a disk (x86)
 
 | Call | Does |
 |---|---|
 | `kernel.os.installed()` | `True` when the OS booted from the disk, `False` when it booted from the CD. |
-| `kernel.os.install()` | Writes the OS and its files onto the first IDE disk and ejects the CD, so the next start is from the disk. |
+| `kernel.os.install()` | Takes the whole disk. It boots under both BIOS and UEFI. |
 | `kernel.os.install(erase=True)` | The same, on a disk that already holds data. **Everything on that disk is lost.** |
+| `kernel.os.install(alongside=True)` | Adds a partition in unpartitioned space and installs a bootloader that offers OSPy and the other systems. |
+| `kernel.os.install(alongside=True, bootloader=False)` | Adds the partition only. The existing bootloader is not touched. |
+| `kernel.os.grub_entry()` | The text to add to another system's GRUB so that it lists OSPy. |
 
-A program that uses either call gets a filesystem (FAT32). Booted from the CD, its files live
-in memory and are copied to the disk by `install()`, including changes made before that.
+After installing, the CD is ejected. A program that uses these calls gets a filesystem
+(FAT32). Booted from the CD, its files live in memory and are copied to the disk by
+`install()`, including changes made before that.
 
-`install()` raises `OSError` if the disk has data and `erase` is not set, if there is no disk
-or it is too small, after a UEFI boot, or if the OS is already installed.
+**Installing alongside another system** changes that disk's partition table. Back up anything
+you cannot lose first. It has been tested in virtual machines only.
 
-Limits: the whole disk is taken (no installing alongside another system), the partition is
-about 40 MB, and only IDE disks are supported, not SATA in AHCI mode or NVMe.
+- It needs about 40 MB of **unpartitioned** space. It does not shrink partitions.
+- It reads MBR and GPT partition tables.
+- With `bootloader=True` under BIOS, GRUB replaces the disk's boot code. On a GPT disk this
+  needs a BIOS boot partition.
+- With `bootloader=True` under UEFI, the loader goes into `EFI/ospy` on the existing EFI
+  system partition (which must be FAT32), and `ospy` is put first in the firmware's boot
+  menu (64-bit only). Secure Boot must be off.
+- The menu lists other systems that have a `grub.cfg` it can read, and Windows.
+
+`install()` raises `OSError`, without changing the disk, if the disk has data and neither
+`erase` nor `alongside` is set, if there is no room, if it is already installed, or if a
+bootloader cannot be placed safely.
+
+Disks: IDE and SATA (AHCI). Not NVMe or USB. The first disk found is used.
 
 ```python
 import kernel.os
 
 if not kernel.os.installed():
-    if input("Install to the disk? (yes/no) ") == "yes":
+    choice = input("Install: whole, alongside, or no? ")
+    if choice == "whole":
         kernel.os.install()
         kernel.os.reboot()
+    elif choice == "alongside":
+        kernel.os.install(alongside=True)
+        kernel.os.reboot()
 ```
-
 
 ## kernel.filesys
 ```python
