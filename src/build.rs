@@ -1,6 +1,7 @@
 //! Compiles the C, links the kernel and the .bin programs, and writes the ISO
 //! and disk image.
 
+use crate::sign;
 use crate::error::{Error, Result};
 use crate::{compile, elf, font, project};
 use std::fs;
@@ -492,6 +493,8 @@ fn disk_image(work: &Path, kernel: &[u8]) -> Result<()> {
     if uefi {
         put(&["::/EFI", "::/EFI/BOOT"], &work.join("disk.efi"), "::/EFI/BOOT/BOOTX64.EFI")?;
     }
+    let mut wanted = std::collections::HashSet::new();
+    sign::sums(&tree, &mut wanted).and_then(|()| sign::sign(&path, START as usize * 512, &wanted)).map_err(io(&path))?;
     // The CD's copy is held in memory while installing, so it ends where the files do
     // (and a little room to write in). The rest of the partition is free space.
     let image = fs::read(&path).map_err(io(&path))?;
@@ -746,5 +749,7 @@ fn fill_disk(work: &Path, disk: &Path) -> Result<()> {
         fs::File::create(disk).and_then(|f| f.set_len(64 * 1024 * 1024)).map_err(io(disk))?;
         run(Command::new("mformat").arg("-i").arg(disk).args(["-F", "::"]))?;
     }
-    copy_tree(work, disk.as_os_str())
+    copy_tree(work, disk.as_os_str())?;
+    let mut wanted = std::collections::HashSet::new();
+    sign::sums(&work.join("disk"), &mut wanted).and_then(|()| sign::sign(disk, 0, &wanted)).map_err(io(disk))
 }

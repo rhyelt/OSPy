@@ -202,21 +202,10 @@ static int slot(u32 dir, u32 i, u32 *lba, u32 *off, const char *file, int line) 
 
 typedef struct {
     char name[261];
-    u32 cluster, size, sum;
-    int is_dir, summed; /* whether `sum` is the CRC-32 of the contents */
+    u32 cluster, size, changed; /* `changed` is the time of the last change, as stored */
+    int is_dir;
     u32 first, last; /* entry numbers: long-name parts, then the short entry */
 } Entry;
-
-/* A file OSPy writes carries the CRC-32 of its contents where FAT32 keeps the creation time:
-   a mark no other system writes, the sum, and a check of the sum, size, time of change and
-   first cluster, so that a change made elsewhere is not mistaken for damage. */
-#define SUMMED 0xCE
-static u32 sum_check(const u8 *e) {
-    u8 b[18];
-    memcpy(b, e + 14, 18);
-    b[4] = b[5] = 0; /* where the check itself goes */
-    return crc32(b, 18) & 0xFFFF;
-}
 
 static const int lfn_at[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
 
@@ -252,8 +241,7 @@ static int next_entry(u32 dir, u32 *i, Entry *out, const char *file, int line) {
         out->cluster = le16(e + 26) | le16(e + 20) << 16;
         out->size = le32(e + 28);
         out->is_dir = (e[11] & 0x10) != 0;
-        out->summed = e[13] == SUMMED && sum_check(e) == le16(e + 18);
-        out->sum = le32(e + 14);
+        out->changed = le32(e + 22);
         out->last = (*i)++;
         return 1;
     }
@@ -456,7 +444,18 @@ static void erase(u32 dir, const Entry *entry, const char *file, int line) {
 
 /* ----- contents ----- */
 /* Sectors in a row on disk are moved with one command. */
-static void load(u32 cluster, u32 size, u8 *to, const char *file, int line) {
+/* A file written by OSPy or the build has 8 bytes after its contents, where other systems do
+   not look: their CRC-32, and a check over it, the size, first cluster and time of change, so
+   that a change made elsewhere is not mistaken for damage. */
+#define RECORD 8
+static void record(u8 *out, u32 sum, u32 size, u32 cluster, u32 changed) {
+    u32 key[5] = {0x5950534F /* "OSPY" */, sum, size, cluster, changed};
+    u32 check = crc32(key, sizeof key);
+    for (int i = 0; i < 4; i++) out[i] = sum >> (8 * i), out[4 + i] = check >> (8 * i);
+}
+
+/* Reads up to `size` bytes and returns how many the chain held. */
+static u32 load(u32 cluster, u32 size, u8 *to, const char *file, int line) {
     u32 done = 0;
     __attribute__((aligned(8))) u8 b[512];
     while (done < size && valid(cluster)) {
@@ -473,16 +472,24 @@ static void load(u32 cluster, u32 size, u8 *to, const char *file, int line) {
         }
         cluster = next;
     }
+    return done;
 }
 
 static const Str empty = {0, ""};
 
 static const Str *contents(const Place *p, const char *file, int line) {
-    char *data = py_alloc((i64)p->entry.size + 1, file, line);
-    load(p->cluster, p->entry.size, (u8 *)data, file, line);
-    if (p->entry.summed && crc32(data, p->entry.size) != p->entry.sum) py_fail("OSError", "the file is damaged", file, line);
+    u32 size = p->entry.size;
+    char *data = py_alloc((i64)size + RECORD + 1, file, line);
+    u32 got = size ? load(p->cluster, size + RECORD, (u8 *)data, file, line) : 0;
+    u8 expected[RECORD];
+    u32 sum = le32((u8 *)data + size);
+    record(expected, sum, size, p->cluster, p->entry.changed);
+    int matches = size && got > size;
+    for (int i = 0; i < RECORD; i++) matches &= (u8)data[size + i] == expected[i];
+    if (got < size || (matches && crc32(data, size) != sum)) py_fail("OSError", "the file is damaged", file, line);
+    data[size] = 0;
     Str *s = py_alloc(sizeof(Str), file, line);
-    s->len = p->entry.size; s->data = data;
+    s->len = size; s->data = data;
     return s;
 }
 
@@ -503,13 +510,15 @@ static void save(const Str *path, const Str *s, const char *file, int line) {
     u32 lba, off;
     if (p.found && p.is_dir) py_fail("IsADirectoryError", p.full->data, file, line);
     if (!p.found && !p.parent) py_fail("FileNotFoundError", p.full->data, file, line);
-    u64 bytes = per_cluster * 512;
+    u64 bytes = per_cluster * 512, total = s->len ? s->len + RECORD : 0;
+    u32 used = 0; /* clusters in the new chain */
     /* Room for the new copy (and for the folder to grow), found before anything changes. */
-    if (s->len && !has_free((s->len + bytes - 1) / bytes + 2, file, line)) py_fail("OSError", "disk is full", file, line);
+    if (total && !has_free((total + bytes - 1) / bytes + 2, file, line)) py_fail("OSError", "disk is full", file, line);
     u32 first = 0, last = 0, done = 0, start = 0, waiting = 0;
     __attribute__((aligned(8))) u8 b[512];
     while (done + waiting * 512 < s->len) {
         last = new_cluster(last, 0, file, line);
+        used++;
         if (!first) first = last;
         u32 lba_now = sector_of(last, 0);
         if (waiting && (lba_now != start + waiting || waiting + per_cluster > 128)) {
@@ -531,6 +540,23 @@ static void save(const Str *path, const Str *s, const char *file, int line) {
         }
     }
     if (waiting && !transfer(start, waiting, (u8 *)s->data + done, 1)) io_fail(file, line);
+    /* Room for the record, which may run past the last cluster of data. */
+    if (used * bytes < total) last = new_cluster(last, 0, file, line);
+    /* The entry's new time, which the record is tied to. */
+    u8 now[32], sum[RECORD];
+    stamp(now);
+    if (s->len) {
+        record(sum, crc32(s->data, s->len), s->len, first, le32(now + 22));
+        u32 c = first, at = 0;
+        for (u64 i = 0; i < RECORD;) {
+            u64 pos = s->len + i;
+            while (at + 1 <= pos / bytes) c = next_cluster(c, file, line), at++;
+            u32 sector = sector_of(c, pos % bytes / 512);
+            read_or_fail(sector, b, file, line);
+            for (; i < RECORD && (s->len + i) / 512 == pos / 512; i++) b[(s->len + i) % 512] = sum[i];
+            write_or_fail(sector, b, file, line);
+        }
+    }
     commit(file, line); /* the new copy is on the disk before anything points at it */
     if (p.found) {
         if (!slot(p.parent, p.entry.last, &lba, &off, file, line)) py_fail("OSError", "the file system is damaged", file, line);
@@ -539,12 +565,8 @@ static void save(const Str *path, const Str *s, const char *file, int line) {
     u8 *e = b + off;
     e[26] = first; e[27] = first >> 8; e[20] = first >> 16; e[21] = first >> 24;
     for (int i = 0; i < 4; i++) e[28 + i] = (u32)s->len >> (8 * i);
-    stamp(e);
-    u32 sum = crc32(s->data, s->len), check;
-    e[13] = SUMMED;
-    for (int i = 0; i < 4; i++) e[14 + i] = sum >> (8 * i);
-    check = sum_check(e);
-    e[18] = check; e[19] = check >> 8;
+    for (int i = 18; i < 20; i++) e[i] = now[i]; /* last used */
+    for (int i = 22; i < 26; i++) e[i] = now[i]; /* last changed; when it was made stays */
     write_or_fail(lba, b, file, line);
     commit(file, line);
     if (p.found && p.cluster) {

@@ -4,6 +4,7 @@ mod elf;
 mod error;
 mod font;
 mod project;
+mod sign;
 mod types;
 
 use std::path::Path;

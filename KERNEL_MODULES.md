@@ -144,10 +144,12 @@ Positions are text cells, or pixels while `kernel.gui` is on.
   but not one that is already running.
 - `filesys`: ASCII names. `type("fat32")` uses the OSPy partition or a whole FAT32 disk. On ARM and
   RISC-V that disk is a USB drive.
-- `filesys`: a file OSPy writes carries a CRC-32 of its contents, and reading one that no longer
-  matches raises `OSError: the file is damaged`; writing it again replaces it. The sum takes the
-  place of the creation time, so other systems show a meaningless one. Files put on the disk by
-  another system, or by the build, are not checked until OSPy writes them.
+- `filesys`: files written by OSPy or put on a disk by the build carry a CRC-32 of their contents,
+  and reading one that no longer matches raises `OSError: the file is damaged`; writing it again
+  replaces it. Files added or changed by another system are not checked until OSPy writes them.
+  The sum is kept just after the contents. When a file fills its last cluster, that takes one more,
+  which `fsck` and `chkdsk` report as a chain longer than the file; letting them shorten it loses
+  only the sum.
 - `sound`: PC speaker, and AC'97 for WAV files (16-bit).
 - `http`: e1000 network card with QEMU/VirtualBox NAT addresses; no `https`.
 - `gui`: the VirtualBox and QEMU display adapters. `mouse`: PS/2 or USB.
