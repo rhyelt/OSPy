@@ -146,6 +146,18 @@ static void boot_entry(const Part *p, u32 mbr_id, const char *loader) { (void)p;
 #endif
 
 /* ----- installing ----- */
+/* A stick holding a CD image is what we were started from, or someone's installer. */
+static int is_cd_image(int d) {
+    static u8 b[512];
+    return disk_io(d, 64, 1, b, 0) && !memcmp(b + 1, "CD001", 5);
+}
+/* The first disk that is not one of those, or -1. */
+static int target(void) {
+    for (int d = 0; d < disk_count(); d++)
+        if (!is_cd_image(d)) return d;
+    return -1;
+}
+
 _Bool k_os_installed(const char *file, int line) {
     (void)file; (void)line;
     return !fs_source.memory && fs_source.start;
@@ -297,11 +309,12 @@ static void beside(int d, _Bool bootloader, const char *file, int line) {
 
 void k_os_install(_Bool erase, _Bool alongside, _Bool bootloader, const char *file, int line) {
     if (!fs_source.memory) OSERROR(fs_source.start ? "this OS is already installed" : "install from the CD the build made");
-    if (!disk_count()) OSERROR("no hard disk to install on");
+    int d = target();
+    if (d < 0) OSERROR("no hard disk to install on");
     if (erase && alongside) OSERROR("erase and alongside cannot be used together");
     fs_sync(file, line);
-    if (alongside) beside(0, bootloader, file, line);
-    else whole_disk(0, erase, file, line);
+    if (alongside) beside(d, bootloader, file, line);
+    else whole_disk(d, erase, file, line);
     cd_eject();
 }
 

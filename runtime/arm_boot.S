@@ -60,3 +60,26 @@ py_start_ctx:
     str x1, [x0, #88]
     str x2, [x0, #96]
     ret
+
+/* py_probe(address): the word there, or all ones if reading it faults. */
+.global py_probe
+py_probe:
+    mrs x3, vbar_el1
+    adr x1, probe_vectors
+    msr vbar_el1, x1
+    isb
+    mov w2, #-1
+    ldr w2, [x0]
+probe_back:
+    msr vbar_el1, x3
+    isb
+    mov w0, w2
+    ret
+.balign 2048
+probe_vectors:
+    .rept 16
+    .balign 128
+    adr x1, probe_back
+    msr elr_el1, x1
+    eret
+    .endr

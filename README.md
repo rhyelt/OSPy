@@ -45,8 +45,9 @@ See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 - A function inside a function takes plain parameters only. A generator cannot `return` a value or receive one with `send()`.
 - `map()`, `filter()`, `zip()`, `enumerate()` and generator expressions are lazy when assigned to a name or returned; written straight into another call they are built as lists. `dict.items()` is a list, not a view.
 - A `lambda` made inside a comprehension keeps that round's value.
-- UEFI boot needs about 192 MB of RAM and reads keys from a PS/2 keyboard or the serial port, so a USB keyboard works only where the firmware passes it on as PS/2.
-- `kernel.gui`, `sound`, `http`, `mouse` and `fat32` disks are x86 only.
+- UEFI boot needs about 192 MB of RAM.
+- `kernel.gui`, `sound`, `http` and `mouse` are x86 only.
+- USB drivers have been tested in QEMU and VirtualBox, not on real hardware.
 
 ## License
 MIT, see [LICENSE](LICENSE).

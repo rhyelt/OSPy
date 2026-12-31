@@ -94,8 +94,7 @@ pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<(String, b
         return Err(Box::new(Error::plain("main.py", "ValueError", format!("your computer is {arch}, which is not supported; call kernel.cpu.arch()"))));
     }
     if arch != "x86-64" && arch != "x86" {
-        let disk = fs.is_some();
-        if let Some(k) = p.kernel.iter().find(|k| matches!(k.as_str(), "sound" | "http" | "gui" | "mouse") || (disk && k.as_str() == "filesys")) {
+        if let Some(k) = p.kernel.iter().find(|k| matches!(k.as_str(), "sound" | "http" | "gui" | "mouse")) {
             return Err(Box::new(Error::plain("main.py", "ImportError", format!("`kernel.{k}` has drivers only for x86-64, not {arch}"))));
         }
     }

@@ -92,6 +92,7 @@ os.reboot
 os.install erase:b=0 alongside:b=0 bootloader:b=1
 os.grub_entry >s
 os.installed >b
+usb.devices >L
 time.now >s
 time.time >i
 time.sleep seconds:f

@@ -48,7 +48,8 @@ you cannot lose first. It has been tested in virtual machines only.
 `erase` nor `alongside` is set, if there is no room, if it is already installed, or if a
 bootloader cannot be placed safely.
 
-Disks: IDE and SATA (AHCI). Not NVMe or USB. The first disk found is used.
+Disks: IDE, SATA (AHCI) and USB drives, not NVMe. The first disk found is used, internal ones
+before USB. A disk or stick holding a CD image (such as the installer itself) is never written.
 
 ```python
 import kernel.os
@@ -141,9 +142,30 @@ Positions are text cells, or pixels while `kernel.gui` is on.
 - Tasks are cooperative: they switch on `pause()`, `sleep()` or while waiting for input.
 - `run()` takes a `.bin` from the same build. Each has its own memory, so programs can run one another,
   but not one that is already running.
-- `filesys`: ASCII names; `type("fat32")` uses the first ATA disk and is x86 only.
+- `filesys`: ASCII names. `type("fat32")` uses the OSPy partition or a whole FAT32 disk. On ARM and
+  RISC-V that disk is a USB drive.
 - `sound`: PC speaker, and AC'97 for WAV files (16-bit).
 - `http`: e1000 network card with QEMU/VirtualBox NAT addresses; no `https`.
-- `gui`: the VirtualBox and QEMU display adapters. `mouse`: PS/2.
+- `gui`: the VirtualBox and QEMU display adapters. `mouse`: PS/2 or USB.
 - `gui`, `mouse`, `sound` and `http` are x86 only.
 - `aarch64`, `arm`, `riscv64` and `riscv32`: QEMU `virt` machine only, with a serial console.
+
+## kernel.usb
+
+| Call | Does |
+|---|---|
+| `kernel.usb.devices()` | A list of what is plugged in, such as `"keyboard: USB Keyboard"`. |
+
+USB hardware needs no import: `input()`, `kernel.keyboard`, `kernel.mouse` and
+`kernel.filesys` work with USB keyboards, mice and drives, on every architecture.
+
+- Controllers: xHCI (USB 3), EHCI (USB 2), and OHCI and UHCI (USB 1). UHCI is x86 only.
+- Devices can be plugged in and pulled out while the OS runs, directly or through hubs. They are
+  noticed when the OS waits for input or looks at disks or devices, not while a program only computes.
+- On ARM and RISC-V, keys come from a USB keyboard or the serial line.
+- Drives must use 512-byte sectors. Keyboards use a US layout.
+- The OS takes the USB controllers over from the firmware. If its driver does not work on a PC,
+  hold Shift while it starts and choose "ospy, leaving USB to the firmware". A USB keyboard then
+  works only if the firmware emulates a PS/2 one, which BIOS (legacy) boot usually does and UEFI
+  boot usually does not. That entry also leaves USB drives unused.
+- The drivers have been tested in QEMU and VirtualBox, not on real hardware.

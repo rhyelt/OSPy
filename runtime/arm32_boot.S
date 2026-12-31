@@ -49,3 +49,22 @@ py_start_ctx:
     str r2, [r0, #32]
     str r1, [r0, #36]
     bx lr
+
+/* py_probe(address): the word there, or all ones if reading it faults. */
+.global py_probe
+py_probe:
+    mrc p15, 0, r3, c12, c0, 0
+    adr r1, probe_vectors
+    mcr p15, 0, r1, c12, c0, 0
+    isb
+    mvn r2, #0
+    ldr r2, [r0]
+    mcr p15, 0, r3, c12, c0, 0
+    isb
+    mov r0, r2
+    bx lr
+.balign 32
+probe_vectors: /* the only one expected is a data abort: skip the load */
+    .rept 8
+    subs pc, lr, #4
+    .endr

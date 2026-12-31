@@ -194,6 +194,7 @@ _Bool k_fs_exists(const Str *path, const char *file, int line);
 _Bool k_fs_isdir(const Str *path, const char *file, int line);
 void k_os_shutdown(const char *file, int line);
 void k_os_reboot(const char *file, int line);
+List *k_usb_devices(const char *file, int line);
 void k_os_install(_Bool erase, _Bool alongside, _Bool bootloader, const char *file, int line);
 const Str *k_os_grub_entry(const char *file, int line);
 _Bool k_os_installed(const char *file, int line);

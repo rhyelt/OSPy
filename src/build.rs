@@ -14,8 +14,9 @@ macro_rules! runtime {
 }
 /// The kernel sources are baked into the compiler.
 const RUNTIME: &[(&str, &str)] = runtime![
+    "runtime.h", "x86_io.h", "usb.h", "disk.h",
     "runtime.h", "x86_io.h", "core.c", "mem.c", "data.c", "input.c", "time.c", "tasks.c", "exec.c", "gen.c",
-    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "os.c", "disk.c", "install.c",
+    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "os.c", "disk.c", "install.c", "usb.c", "usbinfo.c", "xhci.c", "oldusb.c", "pci.c", "keys.c",
     "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S", "arm32_boot.S", "riscv32_boot.S"
 ];
 
@@ -96,7 +97,7 @@ fn object(work: &Path, cache: Option<&Path>, target: &[&str], file: &str) -> Res
         Some(cache) => {
             let text = fs::read(work.join(file)).map_err(io(&work.join(file)))?;
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (file, &text, target, CFLAGS, RUNTIME[0].1, RUNTIME[1].1).hash(&mut h);
+            (file, &text, target, CFLAGS, RUNTIME[0].1, RUNTIME[1].1, RUNTIME[2].1, RUNTIME[3].1).hash(&mut h);
             // The program's own files also read the header made for it.
             if text.windows(7).any(|w| w == b"\"gen.h\"") {
                 fs::read(work.join("gen.h")).map_err(io(&work.join("gen.h")))?.hash(&mut h);
@@ -180,8 +181,19 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     }
     // Without a filesystem type, the folder's files live in memory.
     units.push(if on_disk { "filesys.c" } else { "ramfs.c" });
+    units.push("keys.c");
     if on_disk {
-        units.extend(["disk.c", "install.c"]);
+        units.push("disk.c");
+        if x86 {
+            units.push("install.c");
+        }
+    }
+    // The USB driver takes the keyboard over from the firmware, so it comes with whatever reads one.
+    if on_disk || c.uses.contains("input") || ["keyboard", "mouse", "gui", "usb"].iter().any(|m| has(m)) {
+        units.extend(["usb.c", "xhci.c", "oldusb.c", "pci.c"]);
+    }
+    if has("usb") {
+        units.push("usbinfo.c");
     }
     if c.uses.contains("input") {
         units.push("input.c");
@@ -318,7 +330,11 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
             "riscv32" => "riscv32 -M virt -bios none",
             _ => "riscv64 -M virt -bios none",
         };
-        let qemu = format!("qemu-system-{machine} -nographic -kernel {elf}");
+        let mut qemu = format!("qemu-system-{machine} -nographic -kernel {elf}");
+        if out.join("disk.img").is_file() && on_disk {
+            // These machines have no disk of their own: the files are on a USB drive.
+            qemu.push_str(&format!(" -device qemu-xhci,id=x -drive file={},format=raw,if=none,id=d -device usb-storage,drive=d", out.join("disk.img").display()));
+        }
         return Ok(format!("Built {elf} ({arch})\n{summary}\nRun:  {qemu}"));
     }
 
@@ -395,10 +411,18 @@ for dev in (hd*,*); do
     set others=1
   fi
 done
+menuentry "ospy, leaving USB to the firmware" {
+  search --no-floppy --file --set=root /boot/ospy/menu.cfg
+  multiboot2 /boot/kernel.elf nousb
+}
 if [ $others = 1 ]; then
   set timeout=5
 else
   set timeout=0
+fi
+# Holding Shift shows this menu, for a PC whose USB keyboard the OS cannot drive.
+if keystatus --shift; then
+  set timeout=-1
 fi
 "#;
 
@@ -411,7 +435,7 @@ fn disk_image(work: &Path, kernel: &[u8]) -> Result<()> {
     // GRUB on the disk looks for its menu, so it boots from any partition.
     write(&work.join("installed.cfg"), "search --no-floppy --file --set=root /boot/ospy/menu.cfg\nset prefix=($root)/boot/grub\nconfigfile ($root)/boot/ospy/menu.cfg\n")?;
     // What it needs to start this OS, and to find and start the others on the disk.
-    const MODULES: [&str; 18] = ["regexp", "echo", "linux", "gzio", "part_msdos", "part_gpt", "fat", "ext2", "btrfs", "xfs", "ntfs", "search", "search_fs_file", "configfile", "normal", "multiboot2", "test", "chain"];
+    const MODULES: [&str; 19] = ["keystatus", "regexp", "echo", "linux", "gzio", "part_msdos", "part_gpt", "fat", "ext2", "btrfs", "xfs", "ntfs", "search", "search_fs_file", "configfile", "normal", "multiboot2", "test", "chain"];
     let image_of = |format: &str, out: &str, extra: &[&str]| -> Result<()> {
         run(grub("grub-mkimage", "grub2-mkimage")
             .current_dir(work)
@@ -500,7 +524,7 @@ fn efi_loader(work: &Path) -> Result<()> {
         .current_dir(work)
         .args(["-O", "x86_64-efi", "-c", "early.cfg", "-p", "/boot/grub", "-o"])
         .arg(&loader)
-        .args(["iso9660", "search", "search_fs_file", "configfile", "normal", "multiboot2", "gzio", "test", "efi_gop", "part_gpt", "part_msdos"]))?;
+        .args(["iso9660", "search", "search_fs_file", "configfile", "normal", "multiboot2", "gzio", "test", "keystatus", "efi_gop", "part_gpt", "part_msdos"]))?;
     let size = fs::metadata(&loader).map_err(io(&loader))?.len() + 256 * 1024;
     let disk = work.join("iso/efi.img");
     fs::File::create(&disk).and_then(|f| f.set_len(size.next_multiple_of(64 * 1024))).map_err(io(&disk))?;
@@ -510,8 +534,28 @@ fn efi_loader(work: &Path) -> Result<()> {
     Ok(())
 }
 
-const MENU: &str = "set timeout=0\nset default=0\nmenuentry \"ospy\" {\n  if [ \"$grub_platform\" = \"efi\" ]; then\n    insmod efi_gop\n    \
-    set gfxpayload=1280x800x32,1024x768x32,auto\n  else\n    set gfxpayload=text\n  fi\n  multiboot2 /boot/kernel.elf\n  boot\n}\n";
+/// The CD's menu. It starts at once, unless Shift is held to reach the second entry.
+const MENU: &str = r#"set timeout=0
+set default=0
+if keystatus --shift; then
+  set timeout=-1
+fi
+menuentry "ospy" {
+  if [ "$grub_platform" = "efi" ]; then
+    insmod efi_gop
+    set gfxpayload=1280x800x32,1024x768x32,auto
+  else
+    set gfxpayload=text
+  fi
+  multiboot2 /boot/kernel.elf
+  boot
+}
+menuentry "ospy, leaving USB to the firmware" {
+  set gfxpayload=text
+  multiboot2 /boot/kernel.elf nousb
+  boot
+}
+"#;
 
 /// UEFI boot needs GRUB's EFI files, mtools and the font. Without them, only BIOS files go on the CD.
 fn uefi(has_font: bool) -> bool {
@@ -532,7 +576,7 @@ fn mkrescue(work: &Path, efi: bool, to: &Path) -> Result<()> {
     }
     // Only what the one menu entry needs.
     command
-        .args(["--install-modules=multiboot2 gzio normal part_acorn part_amiga part_apple part_bsd part_dfly part_dvh part_gpt part_msdos part_plan part_sun part_sunpc all_video test", "--locales=", "--fonts=", "--themes=", "-o"])
+        .args(["--install-modules=multiboot2 gzio normal part_acorn part_amiga part_apple part_bsd part_dfly part_dvh part_gpt part_msdos part_plan part_sun part_sunpc all_video test keystatus", "--locales=", "--fonts=", "--themes=", "-o"])
         .arg(to)
         .arg(work.join("iso"));
     if efi && bios.is_some() {
@@ -557,7 +601,7 @@ fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path, has_fo
     let space = kernel.len().next_power_of_two().max(64 * 1024);
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (MENU, platform("i386-pc"), efi, space, 5).hash(&mut h);
+    (MENU, platform("i386-pc"), efi, space, 6).hash(&mut h);
     stamp("grub-mkrescue", &mut h);
     stamp("grub2-mkrescue", &mut h);
     let template = cache.unwrap_or(work).join(format!("{:016x}.iso", h.finish()));

@@ -1,8 +1,8 @@
 /* ARM "virt", 32 and 64-bit: PL011 serial console, PL031 clock, generic timer. */
-#include "runtime.h"
+#include "usb.h"
 
 #define UART ((volatile u32 *)0x09000000)
-void hw_init(void) {}
+void hw_init(void) { usb_init(); }
 static void raw_put(char c) { while (UART[6] & (1 << 5)) {} UART[0] = (u8)c; }
 
 /* The serial terminal does the screen work through ANSI escape codes. */
@@ -26,7 +26,13 @@ int hw_column(void) { return column; }
 int hw_row(void) { return at_row; }
 static int next_raw(int wait);
 char hw_getc(int wait) {
-    int c = next_raw(wait);
+    int c;
+    do { /* the serial line and a USB keyboard, whichever speaks first */
+        usb_poll();
+        int key = kbd_take();
+        if (key >= 0) return (char)key;
+        c = next_raw(0);
+    } while (c < 0 && wait);
     if (c < 0) return 0;
     if (c == '\r') return '\n';
     if (c == 127) return '\b';

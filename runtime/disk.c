@@ -1,18 +1,24 @@
-/* Hard disks (IDE, and SATA through AHCI), their partition tables, and ejecting the CD. */
+/* Hard disks (IDE, SATA through AHCI, and USB drives), their partition tables, and ejecting the CD. */
+#include "disk.h"
+#include "usb.h"
+#if defined(__x86_64__) || defined(__i386__)
+#define PC 1
 #include "x86_io.h"
-void *memcpy(void *, const void *, __SIZE_TYPE__);
-void *memset(void *, int, __SIZE_TYPE__);
+#endif
 
 #define MAX_DISKS 4
 typedef struct {
     int port;       /* AHCI port, or -1 for the IDE disk */
+    int usb;        /* 1 + which USB drive, or 0 */
     u64 sectors;
 } Disk;
 static Disk disks[MAX_DISKS];
-static int disk_total, looked;
+static int disk_total, looked, inside;
 
 /* Cards move a whole run of sectors themselves; it goes through one buffer. */
 __attribute__((section(".heap"), aligned(65536))) static u8 bounce[65536];
+
+#ifdef PC
 static u32 address(const void *p) { return (u32)(__UINTPTR_TYPE__)p; }
 
 /* ----- IDE ----- */
@@ -90,7 +96,7 @@ static void ide_find(void) {
     insw(0x1F0, identity, 256);
     u64 sectors = identity[60] | (u32)identity[61] << 16;
     if (identity[83] & 0x400) sectors = identity[100] | (u32)identity[101] << 16 | (u64)identity[102] << 32;
-    disks[disk_total++] = (Disk){-1, sectors};
+    disks[disk_total++] = (Disk){-1, 0, sectors};
     for (u32 a = 0x80000000; a < 0x80000000 + (32 << 11); a += 0x100) {
         if (pci_read(a, 8) >> 16 != 0x0101) continue; /* class: IDE */
         u32 bar = pci_read(a, 0x20);
@@ -186,17 +192,30 @@ static void ahci_find(void) {
         else if (kind == 0x00000101 && disk_total < MAX_DISKS && ahci_command(port, 0xEC, 0, 0, 512, 0, 0)) {
             const u16 *identity = (const u16 *)bounce;
             u64 sectors = identity[100] | (u32)identity[101] << 16 | (u64)identity[102] << 32;
-            disks[disk_total++] = (Disk){port, sectors};
+            disks[disk_total++] = (Disk){port, 0, sectors};
         }
     }
 }
+
+#endif
 
 /* ----- what the rest of the kernel uses ----- */
 int disk_count(void) {
     if (!looked) {
         looked = 1;
+#ifdef PC
         ide_find();
         ahci_find();
+#endif
+        inside = disk_total;
+    }
+    /* USB last: the disks inside the machine come first. The list changes as drives come and go. */
+    static int generation = -1;
+    int drives = usb_drives();
+    if (generation != usb_generation) {
+        generation = usb_generation;
+        disk_total = inside;
+        for (int n = 0; n < drives && disk_total < MAX_DISKS; n++) disks[disk_total++] = (Disk){-1, n + 1, usb_sectors(n)};
     }
     return disk_total;
 }
@@ -207,8 +226,11 @@ static int disk_part(int d, u64 lba, u32 count, u8 *data, int writing) {
     u32 bytes = count * 512;
     if (writing) memcpy(bounce, data, bytes);
     int port = disks[d].port;
-    int ok = port < 0 ? ide_io(lba, count, writing)
-                      : ahci_command(port, writing ? 0x35 : 0x25, lba, count, bytes, writing, 0);
+    int ok = 0;
+    if (disks[d].usb) ok = usb_transfer(disks[d].usb - 1, lba, count, bounce, writing);
+#ifdef PC
+    else ok = port < 0 ? ide_io(lba, count, writing) : ahci_command(port, writing ? 0x35 : 0x25, lba, count, bytes, writing, 0);
+#endif
     if (ok && !writing) memcpy(data, bounce, bytes);
     return ok;
 }
@@ -223,8 +245,11 @@ int disk_io(int d, u64 lba, u32 count, void *data, int writing) {
 }
 void disk_flush(int d) {
     if (d >= disk_count()) return;
-    if (disks[d].port >= 0) ahci_command(disks[d].port, 0xEA, 0, 0, 0, 0, 0);
+    if (disks[d].usb) usb_flush(disks[d].usb - 1);
+#ifdef PC
+    else if (disks[d].port >= 0) ahci_command(disks[d].port, 0xEA, 0, 0, 0, 0, 0);
     else { outb(0x1F6, 0xE0); outb(0x1F7, 0xE7); wait_ide(0x1F0, 0); }
+#endif
 }
 
 /* ----- partition tables ----- */
@@ -246,7 +271,7 @@ u32 crc32(const void *data, u32 n) {
 /* A GPT is used only if both its checksums are right and everything it says fits
    the disk: a wrong number here would have the installer write over a partition. */
 static int gpt_partitions(int d, Part *out, int max) {
-    static u8 b[512], entries[128 * 128];
+    __attribute__((aligned(8))) static u8 b[512], entries[128 * 128];
     if (!disk_io(d, 1, 1, b, 0) || le(b, 8) != 0x5452415020494645ULL) return -1; /* "EFI PART" */
     u32 size = le(b + 12, 4), sum = le(b + 16, 4), count = le(b + 80, 4), table = (count + 3) / 4;
     if (size < 92 || size > 512) return -1;
@@ -275,7 +300,7 @@ static int gpt_partitions(int d, Part *out, int max) {
 
 /* Fills `out` with the partitions of a disk; -1 if it has no table that makes sense. */
 int disk_partitions(int d, Part *out, int max) {
-    static u8 b[512];
+    __attribute__((aligned(8))) static u8 b[512];
     if (!disk_io(d, 0, 1, b, 0) || le(b + 510, 2) != 0xAA55 || le(b + 11, 2) == 512) return -1;
     for (int i = 0; i < 4; i++) {
         if (b[446 + 16 * i] & 0x7F) return -1;
@@ -294,6 +319,7 @@ int disk_partitions(int d, Part *out, int max) {
     return n;
 }
 
+#ifdef PC
 /* ----- the CD drive ----- */
 static int ide_packet(u16 port, u8 code, u8 option) {
     u16 command[6] = {code, 0, option, 0, 0, 0};
@@ -330,3 +356,4 @@ void cd_eject(void) {
         for (int i = 0; i < 3 && !ahci_command(cd_ports[c], 0xA0, 0, 0, 0, 0, open); i++) {}
     }
 }
+#endif

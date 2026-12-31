@@ -1,5 +1,7 @@
 /* x86-64: VGA text screen and serial port, PS/2 keyboard, CMOS clock, TSC timer. */
 #include "x86_io.h"
+#include "usb.h"
+#include "disk.h"
 
 /* The VGA text buffer, or on a picture screen a buffer of our own that is drawn from. */
 static volatile u16 *VGA = (volatile u16 *)0xB8000;
@@ -75,6 +77,10 @@ static void find_screen(void) {
                 VGA = cells;
             }
         }
+        if (tag[0] == 1) { /* the command line: "nousb" leaves USB to the firmware */
+            for (const char *c = (const char *)(tag + 2); *c; c++)
+                if (c[0] == 'n' && c[1] == 'o' && c[2] == 'u' && c[3] == 's' && c[4] == 'b') usb_off = 1;
+        }
         if (tag[0] == 3 && !py_volume) py_volume = tag[2], py_volume_end = tag[3];
         if (tag[0] == 11 || tag[0] == 12) py_uefi = 1; /* the firmware's table */
         if (tag[0] == 12) py_efi_system = tag[2] | (u64)tag[3] << 32;
@@ -132,6 +138,28 @@ static u16 pit_count(void) {
     return low | inb(0x42) << 8;
 }
 
+#ifdef __x86_64__
+/* The first 4 GiB are mapped at boot. A device placed above that gets its
+   gigabyte mapped here, uncached. */
+__attribute__((section(".pagetables"), aligned(4096))) static u64 high_table[512], high_pages[512];
+volatile u8 *hw_map(u64 address) {
+    if (address < 0x100000000ULL) return (volatile u8 *)address;
+    u64 *pml4, gigabyte = address >> 30, top = address >> 39;
+    static int used;
+    if (used || top >= 512 || (address & 0x3FFFFFFF) > 0x3FF00000) return 0;
+    used = 1;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(pml4));
+    u64 *table = (u64 *)(pml4[top] & ~0xFFFULL);
+    if (!(pml4[top] & 1)) pml4[top] = (u64)high_table | 3, table = high_table;
+    for (u64 i = 0; i < 512; i++) high_pages[i] = (gigabyte << 30 | i << 21) | 0x9B;
+    table[gigabyte & 511] = (u64)high_pages | 3;
+    __asm__ volatile("mov %%cr3, %%rax\n mov %%rax, %%cr3" : : : "rax", "memory");
+    return (volatile u8 *)address;
+}
+#else
+volatile u8 *hw_map(u64 address) { return address < 0x100000000ULL ? (volatile u8 *)(u32)address : 0; }
+#endif
+
 void hw_init(void) {
     find_screen();
     if (framebuffer.base) blank_picture();
@@ -156,6 +184,7 @@ void hw_init(void) {
     tsc_per_us = (rdtsc() - a) / 30000;
     if (!tsc_per_us) tsc_per_us = 1;
     tsc_start = rdtsc();
+    usb_init();
 }
 u64 hw_us(void) { return (rdtsc() - tsc_start) / tsc_per_us; }
 
@@ -241,39 +270,6 @@ void hw_typing(int delta) { typing += delta; move_cursor(); }
 int hw_column(void) { return col; }
 int hw_row(void) { return row; }
 
-static const char low[58]  = "\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-static const char high[58] = "\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
-static int shift, caps, extended;
-static u8 queue[32];
-static u32 head, tail;
-
-static void push_key(u8 k) { if (head - tail < sizeof queue) queue[head++ % sizeof queue] = k; }
-
-static void scancode(u8 code) {
-    if (code == 0xE0) { extended = 1; return; }
-    int ext = extended;
-    extended = 0;
-    if (code == 0x2A || code == 0x36) shift = 1;
-    else if (code == 0xAA || code == 0xB6) shift = 0;
-    else if (code == 0x3A) caps = !caps;
-    else if (ext) {
-        static const u8 codes[] = {0x48, 0x50, 0x4B, 0x4D, 0x47, 0x4F, 0x49, 0x51, 0x52, 0x53};
-        for (int i = 0; i < 10; i++) if (code == codes[i]) push_key(KEY_UP + i);
-        if (code == 0x1C) push_key('\n');
-        if (code == 0x35) push_key('/');
-    } else if (code >= 0x47 && code <= 0x53) {
-        static const char pad[] = "789-456+1230."; /* the number pad */
-        push_key(pad[code - 0x47]);
-    } else if (code >= 0x3B && code <= 0x44) push_key(KEY_F1 + code - 0x3B);
-    else if (code == 0x57 || code == 0x58) push_key(KEY_F1 + 10 + code - 0x57);
-    else if (code < 58) {
-        char c = shift ? high[code] : low[code];
-        if (caps && c >= 'a' && c <= 'z') c -= 32;
-        else if (caps && c >= 'A' && c <= 'Z') c += 32;
-        if (c) push_key(c);
-    }
-}
-
 /* Reads whatever the keyboard controller has waiting, keys and mouse alike. */
 void ps2_pump(void) {
     for (int i = 0; i < 64; i++) {
@@ -281,7 +277,7 @@ void ps2_pump(void) {
         if (status == 0xFF || !(status & 1)) return;
         u8 byte = inb(0x60);
         if (status & 0x20) { if (ps2_mouse) ps2_mouse(byte); }
-        else scancode(byte);
+        else kbd_scancode(byte);
     }
 }
 
@@ -294,7 +290,9 @@ char hw_getc(int wait) {
             return c == 127 ? '\b' : c;
         }
         ps2_pump();
-        if (head != tail) return (char)queue[tail++ % sizeof queue];
+        usb_poll();
+        int key = kbd_take();
+        if (key >= 0) return (char)key;
         if (wait) hw_idle();
     } while (wait);
     return 0;

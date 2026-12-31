@@ -1,5 +1,6 @@
 /* kernel.filesys (fat32): files on a disk, or in memory on a CD that can install itself. */
-#include "x86_io.h"
+#include "disk.h"
+__attribute__((weak)) u32 py_volume, py_volume_end; /* only a PC has an install CD */
 void *memcpy(void *, const void *, __SIZE_TYPE__);
 
 static u32 info_sector;
@@ -22,7 +23,7 @@ static int write_sector(u32 lba, const u8 *in) { return transfer(lba, 1, (u8 *)i
 static void flush_disk(void) { if (!fs_source.memory) disk_flush(fs_source.disk); }
 
 /* One sector of the allocation table is kept in memory; chains are read from it. */
-static u8 table[512];
+__attribute__((aligned(8))) static u8 table[512]; /* read as words: ARM with no MMU insists */
 static u32 table_at;
 static int table_dirty;
 static int table_flush(void);
@@ -32,7 +33,7 @@ static u32 le16(const u8 *p) { return p[0] | p[1] << 8; }
 static u32 le32(const u8 *p) { return le16(p) | le16(p + 2) << 16; }
 
 int fs_mount(Source source) {
-    u8 b[512];
+    __attribute__((aligned(8))) u8 b[512];
     table_flush();
     fs_source = source;
     mounted = 0;
@@ -59,7 +60,7 @@ int fs_mount(Source source) {
 
 /* A partition the build made carries the label "OSPY". */
 int fs_is_ours(int disk, u64 start) {
-    u8 b[512];
+    __attribute__((aligned(8))) u8 b[512];
     static const char label[] = "OSPY       ";
     if (!disk_io(disk, start, 1, b, 0) || le16(b + 510) != 0xAA55) return 0;
     for (int i = 0; i < 11; i++)
@@ -136,7 +137,7 @@ static void commit(const char *file, int line) {
 static void set_fat(u32 c, u32 value, const char *file, int line) {
     /* The volume's cached free-space count goes stale once we write: mark it unknown. */
     if (info_sector) {
-        u8 b[512];
+        __attribute__((aligned(8))) u8 b[512];
         if (read_sector(info_sector, b) && le32(b) == 0x41615252) {
             for (int i = 488; i < 496; i++) b[i] = 0xFF;
             write_or_fail(info_sector, b, file, line);
@@ -196,7 +197,7 @@ static const int lfn_at[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
 
 /* Reads the next real entry at or after *i. */
 static int next_entry(u32 dir, u32 *i, Entry *out, const char *file, int line) {
-    u8 b[512];
+    __attribute__((aligned(8))) u8 b[512];
     int have_long = 0;
     u32 lba, off, loaded = 0;
     out->name[260] = 0;
@@ -275,6 +276,7 @@ typedef struct {
 } Place;
 
 static void walk(const Str *path, Place *p, const char *file, int line) {
+    if (!mounted) fs_init();
     if (!mounted) py_fail("OSError", "no FAT32 disk attached", file, line);
     p->full = absolute(path, file, line);
     const char *s = p->full->data;
@@ -303,7 +305,7 @@ static int short_ok(char c) {
 }
 
 static int short_taken(u32 dir, const u8 *name, const char *file, int line) {
-    u8 b[512];
+    __attribute__((aligned(8))) u8 b[512];
     u32 lba, off, loaded = 0;
     for (u32 i = 0; slot(dir, i, &lba, &off, file, line); i++) {
         if (lba != loaded) { read_or_fail(lba, b, file, line); loaded = lba; }
@@ -373,7 +375,7 @@ static void create(u32 dir, const char *name, i64 len, int attr, u32 cluster, u3
 
     int parts = (int)((len + 12) / 13), need = parts + 1, run = 0;
     u32 lba, off, at = 0;
-    u8 b[512];
+    __attribute__((aligned(8))) u8 b[512];
     /* Find `need` free entries in a row, growing the folder if there are none. */
     for (u32 i = 0;; i++) {
         if (!slot(dir, i, &lba, &off, file, line)) {
@@ -416,7 +418,7 @@ static void create(u32 dir, const char *name, i64 len, int attr, u32 cluster, u3
 
 static void erase(u32 dir, const Entry *entry, const char *file, int line) {
     u32 lba, off;
-    u8 b[512];
+    __attribute__((aligned(8))) u8 b[512];
     for (u32 i = entry->first; i <= entry->last; i++) {
         if (!slot(dir, i, &lba, &off, file, line)) break;
         read_or_fail(lba, b, file, line);
@@ -429,7 +431,7 @@ static void erase(u32 dir, const Entry *entry, const char *file, int line) {
 /* Sectors in a row on disk are moved with one command. */
 static void load(u32 cluster, u32 size, u8 *to, const char *file, int line) {
     u32 done = 0;
-    u8 b[512];
+    __attribute__((aligned(8))) u8 b[512];
     while (done < size && valid(cluster)) {
         u32 first = cluster, run = 1, next = next_cluster(cluster, file, line);
         while (next == first + run && (run + 1) * per_cluster <= 128) next = next_cluster(first + run++, file, line);
@@ -477,7 +479,7 @@ static void save(const Str *path, const Str *s, const char *file, int line) {
     /* Room for the new copy (and for the folder to grow), found before anything changes. */
     if (s->len && !has_free((s->len + bytes - 1) / bytes + 2, file, line)) py_fail("OSError", "disk is full", file, line);
     u32 first = 0, last = 0, done = 0, start = 0, waiting = 0;
-    u8 b[512];
+    __attribute__((aligned(8))) u8 b[512];
     while (done + waiting * 512 < s->len) {
         last = new_cluster(last, 0, file, line);
         if (!first) first = last;
@@ -591,7 +593,7 @@ void k_fs_mkdir(const Str *dir, const Str *name, const char *file, int line) {
     u32 lba, off;
     fresh(dir, name, &p, file, line);
     u32 c = new_cluster(0, 1, file, line);
-    u8 b[512] = {0};
+    __attribute__((aligned(8))) u8 b[512] = {0};
     u32 up = p.parent == root_cluster ? 0 : p.parent;
     for (int k = 0; k < 2; k++) { /* "." and ".." */
         u8 *e = b + 32 * k;
