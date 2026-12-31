@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-# num-bigint instead of the default malachite, which takes far longer to compile.
+# num-bigint (stubbed below) instead of the default malachite, which takes far longer to compile.
 rustpython-parser = { version = "0.4", default-features = false, features = ["location", "num-bigint"] }
 
 [profile.release]
@@ -14,6 +14,10 @@ panic = "abort"
 # The compiler runs for milliseconds and clang does the heavy work, so build it as fast as possible.
 opt-level = 0
 codegen-units = 256
+incremental = true # a rebuild after an edit: 0.4 s instead of 2
 
 [patch.crates-io]
 unicode_names2 = { path = "stubs/unicode_names2" }
+is-macro = { path = "stubs/is-macro" }
+num-bigint = { path = "stubs/num-bigint" }
+num-traits = { path = "stubs/num-traits" }

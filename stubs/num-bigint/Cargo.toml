@@ -1,0 +1,10 @@
+# Stands in for the real crate, which was the longest wait in a clean build. A
+# compiled program's integers are 64-bit, so the parser needs no big ones.
+[package]
+name = "num-bigint"
+version = "0.4.8"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+num-traits = { path = "../num-traits" }

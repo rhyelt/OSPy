@@ -1,0 +1,11 @@
+# Stands in for the real crate, which builds `syn` for this one derive: that was
+# a quarter of the time a clean build took.
+[package]
+name = "is-macro"
+version = "0.3.8"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "is_macro"
+proc-macro = true

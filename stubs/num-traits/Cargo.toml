@@ -1,0 +1,7 @@
+# Stands in for the real crate: the parser only asks these two questions of an
+# integer, and the real one holds up the build behind a build script.
+[package]
+name = "num-traits"
+version = "0.2.19"
+edition = "2021"
+license = "MIT"
