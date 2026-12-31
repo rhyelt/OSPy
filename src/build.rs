@@ -17,7 +17,7 @@ const RUNTIME: &[(&str, &str)] = runtime![
     "runtime.h", "x86_io.h", "usb.h", "disk.h",
     "runtime.h", "x86_io.h", "core.c", "mem.c", "data.c", "input.c", "time.c", "tasks.c", "exec.c", "gen.c",
     "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "os.c", "disk.c", "install.c", "usb.c", "usbinfo.c", "xhci.c", "oldusb.c", "pci.c", "keys.c",
-    "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S", "arm32_boot.S", "riscv32_boot.S"
+    "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "serial.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S", "arm32_boot.S", "riscv32_boot.S"
 ];
 
 const X86_64: &[&str] = &["--target=x86_64-unknown-none-elf", "-mno-red-zone"];
@@ -166,10 +166,10 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     let mut units: Vec<&str> = match arch.as_str() {
         "x86-64" => vec!["x86_boot.S", "x86.c"],
         "x86" => vec!["x86_32_boot.S", "x86.c", "int64.c"],
-        "aarch64" => vec!["arm_boot.S", "arm.c"],
-        "arm" => vec!["arm32_boot.S", "arm.c", "int64.c"],
-        "riscv32" => vec!["riscv32_boot.S", "riscv.c", "int64.c"],
-        _ => vec!["riscv_boot.S", "riscv.c"],
+        "aarch64" => vec!["arm_boot.S", "arm.c", "serial.c"],
+        "arm" => vec!["arm32_boot.S", "arm.c", "serial.c", "int64.c"],
+        "riscv32" => vec!["riscv32_boot.S", "riscv.c", "serial.c", "int64.c"],
+        _ => vec!["riscv_boot.S", "riscv.c", "serial.c"],
     };
     units.extend(["core.c", "mem.c", "data.c", "exec.c", "gen.c"]);
     // Without the font a UEFI screen would stay blank, so such an ISO boots through BIOS only.

@@ -36,12 +36,7 @@ static void byte(u8 b) {
     have = 0;
     buttons = packet[0] & 7;
     if (packet[0] & 0xC0) return; /* overflow */
-    px += packet[1] - ((packet[0] << 4) & 0x100);
-    py -= packet[2] - ((packet[0] << 3) & 0x100);
-    if (px < 0) px = 0;
-    if (py < 0) py = 0;
-    if (px >= width) px = width - 1;
-    if (py >= height) py = height - 1;
+    moved(buttons, packet[1] - ((packet[0] << 4) & 0x100), ((packet[0] << 3) & 0x100) - packet[2]);
 }
 
 static void wait_in(void) { for (int i = 0; i < 100000 && (inb(0x64) & 2); i++) {} }

@@ -170,32 +170,33 @@ static void attach(Controller *host, int port, int speed, Device *parent, int pa
     } else d->kind = USB_OTHER;
 }
 
+/* Drops what left a port (or a hub's port) and says whether something there is still unattached. */
+static int vacant(Controller *host, int port, Device *parent, int parent_port, int state) {
+    for (int i = 0; i < DEVICES; i++) {
+        Device *d = &devices[i];
+        if (!d->used || d->host != host || d->port != port || d->parent != parent || d->parent_port != parent_port) continue;
+        if ((state & 1) && !(state & 2)) return 0;
+        forget(d);
+    }
+    return state & 1;
+}
 /* Looks at a root port and brings the list of devices up to date. */
 static void root_port(Controller *host, int port, int first) {
     int state = host->ops->port_state(host, port);
-    Device *here = 0;
-    for (int i = 0; i < DEVICES; i++)
-        if (devices[i].used && devices[i].host == host && devices[i].port == port && !devices[i].parent) here = &devices[i];
-    if (here && (!(state & 1) || (state & 2))) forget(here), here = 0;
-    if (!here && (state & 1) && (first || (state & 2))) {
-        if (!first) usb_pause(100000); /* let the plug settle */
-        for (int tries = 0; tries < 2; tries++) {
-            int speed = host->ops->port_reset(host, port);
-            if (!speed) return;
-            int before = usb_generation;
-            attach(host, port, speed, 0, 0);
-            if (usb_generation != before) return;
-        }
+    if (!vacant(host, port, 0, 0, state) || !(first || (state & 2))) return;
+    if (!first) usb_pause(100000); /* let the plug settle */
+    for (int tries = 0; tries < 2; tries++) {
+        int speed = host->ops->port_reset(host, port);
+        if (!speed) return;
+        int before = usb_generation;
+        attach(host, port, speed, 0, 0);
+        if (usb_generation != before) return;
     }
 }
 static void hub_changes(Device *d) {
     for (int p = 1; p <= d->hub_ports; p++) {
         int state = hub_port(d, p);
-        Device *here = 0;
-        for (int i = 0; i < DEVICES; i++)
-            if (devices[i].used && devices[i].parent == d && devices[i].parent_port == p) here = &devices[i];
-        if (here && (!(state & 1) || (state & 2))) forget(here), here = 0;
-        if (!here && (state & 3) == 3) {
+        if (vacant(d->host, d->port, d, p, state) && (state & 2)) {
             usb_pause(100000);
             hub_attach(d, p);
         }

@@ -13,6 +13,12 @@ static int wait_for(volatile u8 *at, u32 mask, u32 want, u32 ms) {
     return 0;
 }
 static u32 low(const void *p) { return (u32)physical(p); }
+/* The queues of keyboards and mice: puts `to` where `from` is. 0 if `from` is not there. */
+static int swap(void *list[16], const void *from, void *to) {
+    for (int i = 0; i < 16; i++)
+        if (list[i] == from) { list[i] = to; return 1; }
+    return 0;
+}
 
 /* Gives a device its address: from then on it answers to that. */
 static int set_address(Device *d) {
@@ -43,7 +49,7 @@ typedef struct {
     Qh *head, *work;
     Qtd *qtd;           /* three */
     u32 *frames;
-    Qh *listening[16];
+    void *listening[16];
 } Ehci;
 #define E_QH(d) ((Qh *)(d)->memory)
 #define E_QTD(d) ((Qtd *)((d)->memory + 256))
@@ -123,7 +129,7 @@ static void e_relink(Ehci *h) {
     u32 next = 1;
     for (int i = 0; i < 16; i++)
         if (h->listening[i]) {
-            h->listening[i]->link = next;
+            ((Qh *)h->listening[i])->link = next;
             next = low(h->listening[i]) | 2;
         }
     for (int i = 0; i < 1024; i++) h->frames[i] = next;
@@ -140,16 +146,14 @@ static void e_arm(Device *d) {
 static void e_listen(Device *d) {
     Ehci *h = d->host->state;
     Qh *q = E_QH(d);
-    for (int i = 0; i < 16; i++)
-        if (h->listening[i] == q) { e_arm(d); return; }
+    if (swap(h->listening, q, q)) { e_arm(d); return; }
     memset(q, 0, sizeof *q);
     qh_fill(q, d, d->in.number, d->in.packet, 0);
     q->caps |= 0x01 | (d->speed != HIGH ? 0x1C00 : 0); /* when in each millisecond */
     q->overlay.alternate = 1;
     q->overlay.next = 1;
     e_arm(d);
-    for (int i = 0; i < 16; i++)
-        if (!h->listening[i]) { h->listening[i] = q; break; }
+    swap(h->listening, 0, q);
     e_relink(h);
 }
 static int e_heard(Device *d) {
@@ -162,11 +166,7 @@ static int e_heard(Device *d) {
 }
 static void e_forget(Device *d) {
     Ehci *h = d->host->state;
-    for (int i = 0; i < 16; i++)
-        if (h->listening[i] == E_QH(d)) {
-            h->listening[i] = 0;
-            e_relink(h);
-        }
+    if (swap(h->listening, E_QH(d), 0)) e_relink(h);
 }
 static volatile u8 *e_port(Ehci *h, int p) { return h->op + 0x44 + 4 * p; }
 static int e_port_state(Controller *c, int p) {
@@ -236,7 +236,7 @@ typedef struct {
     volatile u32 *hcca;
     Ed *work, *bulk;
     Td *td;             /* four: three used and the end */
-    Ed *listening[16];
+    void *listening[16];
 } Ohci;
 #define O_ED(d) ((Ed *)(d)->memory)
 #define O_TD(d) ((Td *)((d)->memory + 64))  /* two */
@@ -308,7 +308,7 @@ static void o_relink(Ohci *h) {
     usb_pause(2000);
     for (int i = 0; i < 16; i++)
         if (h->listening[i]) {
-            h->listening[i]->next = next;
+            ((Ed *)h->listening[i])->next = next;
             next = low(h->listening[i]);
         }
     for (int i = 0; i < 32; i++) h->hcca[i] = next;
@@ -327,14 +327,12 @@ static void o_listen(Device *d) {
     Ohci *h = d->host->state;
     Ed *e = O_ED(d);
     Td *t = O_TD(d);
-    for (int i = 0; i < 16; i++)
-        if (h->listening[i] == e) { o_arm(d, (e->head & ~15u) == low(&t[1])); return; }
+    if (swap(h->listening, e, e)) { o_arm(d, (e->head & ~15u) == low(&t[1])); return; }
     memset(e, 0, sizeof *e);
     e->head = low(&t[0]) | (u32)d->in.toggle << 1;
     e->control = ed_control(d, d->in.number, d->in.packet);
     o_arm(d, 0);
-    for (int i = 0; i < 16; i++)
-        if (!h->listening[i]) { h->listening[i] = e; break; }
+    swap(h->listening, 0, e);
     o_relink(h);
 }
 static int o_heard(Device *d) {
@@ -348,11 +346,7 @@ static int o_heard(Device *d) {
 }
 static void o_forget(Device *d) {
     Ohci *h = d->host->state;
-    for (int i = 0; i < 16; i++)
-        if (h->listening[i] == O_ED(d)) {
-            h->listening[i] = 0;
-            o_relink(h);
-        }
+    if (swap(h->listening, O_ED(d), 0)) o_relink(h);
 }
 static int o_port_state(Controller *c, int p) {
     volatile u8 *r = ((Ohci *)c->state)->r + 0x54 + 4 * p;
@@ -409,7 +403,7 @@ typedef struct {
     u32 *frames;
     Uqh *work;
     Utd *td;
-    Uqh *listening[16];
+    void *listening[16];
 } Uhci;
 #define U_QH(d) ((Uqh *)(d)->memory)
 #define U_TD(d) ((Utd *)((d)->memory + 64))
@@ -479,7 +473,7 @@ static void u_relink(Uhci *h) {
     u32 next = low(h->work) | 2;
     for (int i = 0; i < 16; i++)
         if (h->listening[i]) {
-            h->listening[i]->link = next;
+            ((Uqh *)h->listening[i])->link = next;
             next = low(h->listening[i]) | 2;
         }
     barrier();
@@ -494,12 +488,10 @@ static void u_arm(Device *d) {
 static void u_listen(Device *d) {
     Uhci *h = d->host->state;
     Uqh *q = U_QH(d);
-    for (int i = 0; i < 16; i++)
-        if (h->listening[i] == q) { u_arm(d); return; }
+    if (swap(h->listening, q, q)) { u_arm(d); return; }
     q->element = 1;
     u_arm(d);
-    for (int i = 0; i < 16; i++)
-        if (!h->listening[i]) { h->listening[i] = q; break; }
+    swap(h->listening, 0, q);
     u_relink(h);
 }
 static int u_heard(Device *d) {
@@ -512,12 +504,10 @@ static int u_heard(Device *d) {
 }
 static void u_forget(Device *d) {
     Uhci *h = d->host->state;
-    for (int i = 0; i < 16; i++)
-        if (h->listening[i] == U_QH(d)) {
-            h->listening[i] = 0;
-            u_relink(h);
-            usb_pause(2000);
-        }
+    if (swap(h->listening, U_QH(d), 0)) {
+        u_relink(h);
+        usb_pause(2000);
+    }
 }
 static int u_port_state(Controller *c, int p) {
     u16 io = ((Uhci *)c->state)->io + 0x10 + 2 * p, v = inw(io);
