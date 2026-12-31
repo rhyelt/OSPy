@@ -694,6 +694,42 @@ _Bool k_fs_exists(const Str *path, const char *file, int line) { Place p; walk(p
 _Bool k_fs_isdir(const Str *path, const char *file, int line) { Place p; walk(path, &p, file, line); return p.found && p.is_dir; }
 
 /* ----- kernel.os: installing onto the disk ----- */
+/* Waits until the drive at `port` is not busy, and for data if `want` is set. */
+static int wait_cd(u16 port, u8 want) {
+    for (int i = 0; i < 1000000; i++) {
+        u8 s = inb(port + 7);
+        if (s == 0 || s == 0xFF) return 0;
+        if (!(s & 0x80) && ((s & 1) || !want || (s & want))) return !(s & 1);
+    }
+    return 0;
+}
+
+static int packet(u16 port, u8 code, u8 option) {
+    u16 command[6] = {code, 0, option, 0, 0, 0};
+    outb(port + 1, 0); outb(port + 4, 0); outb(port + 5, 8);
+    outb(port + 7, 0xA0);
+    if (!wait_cd(port, 8)) return 0;
+    outsw(port, command, 6);
+    return wait_cd(port, 0);
+}
+
+/* Takes the install CD out, so that the next start is from the disk. */
+static void eject_cd(void) {
+    static u16 identity[256];
+    for (int drive = 0; drive < 4; drive++) {
+        u16 port = drive < 2 ? 0x1F0 : 0x170;
+        outb(port + 6, drive & 1 ? 0xB0 : 0xA0);
+        for (int i = 0; i < 4; i++) inb(port + 7); /* give the drive time to answer */
+        outb(port + 7, 0xA1); /* only CD drives answer this */
+        if (!wait_cd(port, 8)) continue;
+        insw(port, identity, 256);
+        /* A drive reports a changed disc by failing the first command, so try again. */
+        for (int i = 0; i < 3 && !packet(port, 0x1E, 0); i++) {} /* unlock the tray */
+        for (int i = 0; i < 3 && !packet(port, 0x1B, 2); i++) {} /* open it */
+    }
+    outb(0x1F6, 0xE0);
+}
+
 _Bool k_os_installed(const char *file, int line) {
     (void)file; (void)line;
     return !volume && partition;
@@ -709,7 +745,8 @@ void k_os_install(_Bool erase, const char *file, int line) {
     if (!status || status == 0xFF || !wait_disk(1)) py_fail("OSError", "no hard disk to install on", file, line);
     static u16 identity[256];
     insw(0x1F0, identity, 256);
-    if ((identity[60] | (u32)identity[61] << 16) < volume_sectors) py_fail("OSError", "the hard disk is too small", file, line);
+    /* The partition is bigger than what the CD holds of it. */
+    if ((identity[60] | (u32)identity[61] << 16) < le32(volume + 454) + le32(volume + 458)) py_fail("OSError", "the hard disk is too small", file, line);
     /* A disk with anything at its start is in use. */
     for (u32 lba = 0; !erase && lba < 64; lba++) {
         if (!disk_transfer(lba, 1, first, 0)) py_fail("OSError", "disk read failed", file, line);
@@ -724,4 +761,5 @@ void k_os_install(_Bool erase, const char *file, int line) {
         if (!disk_transfer(lba, count, volume + (u64)lba * 512, 1)) py_fail("OSError", "disk write failed", file, line);
     }
     flush_disk();
+    eject_cd();
 }

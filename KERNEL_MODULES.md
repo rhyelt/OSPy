@@ -22,7 +22,7 @@ x86 uses ACPI. If a machine cannot be switched off, it says it is safe to turn o
 | Call | Does |
 |---|---|
 | `kernel.os.installed()` | `True` when the OS booted from the disk, `False` when it booted from the CD. |
-| `kernel.os.install()` | Writes the OS and its files onto the first IDE disk, so it boots without the CD. |
+| `kernel.os.install()` | Writes the OS and its files onto the first IDE disk and ejects the CD, so the next start is from the disk. |
 | `kernel.os.install(erase=True)` | The same, on a disk that already holds data. **Everything on that disk is lost.** |
 
 A program that uses either call gets a filesystem (FAT32). Booted from the CD, its files live

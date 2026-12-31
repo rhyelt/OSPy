@@ -331,10 +331,10 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     let mut qemu = format!("qemu-system-x86_64 -cdrom {}", iso.display());
     if on_disk {
         report.push_str(&format!("\nDisk: {}", disk.display()));
-        qemu.push_str(&format!(" -drive file={},format=raw,if=ide,index=0 -boot d", disk.display()));
+        qemu.push_str(&format!(" -drive file={},format=raw,if=ide,index=0 -boot {}", disk.display(), if installable { "order=dc" } else { "d" }));
     }
     if installable {
-        report.push_str("\nAfter kernel.os.install(), start from the disk by running without -cdrom and -boot d.");
+        report.push_str("\nAfter kernel.os.install(), it ejects the CD and the next start is from the disk.");
     }
     if has("sound") {
         qemu.push_str(" -audiodev pa,id=snd -device AC97,audiodev=snd -machine pcspk-audiodev=snd");
@@ -394,6 +394,12 @@ fn disk_image(work: &Path, kernel: &[u8]) -> Result<()> {
         run(Command::new("mmd").arg("-i").arg(&target).arg("::/boot"))?;
     }
     run(Command::new("mcopy").arg("-i").arg(&target).arg("-o").arg(&elf).arg("::/boot/kernel.elf"))?;
+    // The CD's copy is held in memory while installing, so it ends where the files do
+    // (and a little room to write in). The rest of the partition is free space.
+    let image = fs::read(&path).map_err(io(&path))?;
+    let used = image.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
+    let keep = (used + 1024 * 1024).next_multiple_of(512).min(image.len());
+    fs::File::options().write(true).open(&path).and_then(|f| f.set_len(keep as u64)).map_err(io(&path))?;
     run(Command::new("gzip").args(["-n", "-f"]).arg(&path))?;
     Ok(())
 }
