@@ -17,11 +17,11 @@ The ISO goes to `<folder>-build/` next to the project; the build prints the QEMU
 - The OS starts `main.bin`. `main.py` may be at the top, in `system/`, `sys/` or `main/`, or else in the
   shallowest subfolder that has one. Imports are looked for beside `main.py`, then at the top.
 - `run("apps/game.bin")` runs another program. It needs no import.
-- Without `kernel.filesys.type("fat32")` the files are held in memory and changes are lost at power-off.
-  With it, they are on a disk image, which the VM needs attached.
+- With `import kernel.filesys` the files are on a FAT32 disk image, which the VM needs attached. Without it
+  they are held in memory and changes are lost at power-off.
 - Hidden files and folders, `__pycache__`, `node_modules`, `target` and `*-build` are left out.
 
-Needs: `clang`, `ld.lld`, `grub-mkrescue`, `xorriso`, and `mtools` (for UEFI boot and `kernel.filesys.type`). UEFI boot also needs GRUB's `x86_64-efi` files; without them the ISO boots through BIOS only.
+Needs: `clang`, `ld.lld`, `grub-mkrescue`, `xorriso`, and `mtools` (for UEFI boot and `kernel.filesys`). UEFI boot also needs GRUB's `x86_64-efi` files; without them the ISO boots through BIOS only.
 
 ## Language
 - `int` (64-bit), `float`, `bool`, `str`, `list`, `dict`, `set`, tuples and unpacking.

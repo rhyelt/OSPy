@@ -67,13 +67,11 @@ if not kernel.os.installed():
 ## kernel.filesys
 ```python
 import kernel.filesys
-
-kernel.filesys.type("fat32")  # optional: keep the files on a disk
 ```
 
-The root `/` is your OS folder. Without `type()` it lives in memory and changes are lost at power-off.
-With `type("fat32")` it is a disk image: files the OS creates are kept between builds, and files from the
-folder are copied over again on each build.
+The root `/` is your OS folder. Importing `kernel.filesys` puts it on a FAT32 disk image, which the VM
+needs attached: files the OS creates are kept between builds, and files from the folder are copied over
+again on each build. A program that does not import it keeps its files in memory until power-off.
 
 | Call | Does |
 | --- | --- |
@@ -157,7 +155,7 @@ Positions are text cells, or pixels while `kernel.gui` is on.
 - Tasks are cooperative: they switch on `pause()`, `sleep()` or while waiting for input.
 - `run()` takes a `.bin` from the same build. Each has its own memory, so programs can run one another,
   but not one that is already running.
-- `filesys`: ASCII names. `type("fat32")` uses the OSPy partition or a whole FAT32 disk. On ARM and
+- `filesys`: ASCII names. it uses the OSPy partition or a whole FAT32 disk. On ARM and
   RISC-V that disk is a USB drive.
 - `filesys`: files written by OSPy or put on a disk by the build carry a CRC-32 of their contents,
   and reading one that no longer matches raises `OSError: the file is damaged`; writing it again

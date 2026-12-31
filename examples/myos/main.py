@@ -2,8 +2,6 @@ import kernel.filesys
 from kernel import time
 import apps.greet
 
-kernel.filesys.type("fat32")
-
 
 def factorial(n: int):
     if n <= 1:

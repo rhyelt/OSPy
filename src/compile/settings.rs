@@ -2,10 +2,10 @@
 
 use super::*;
 
-/// Reads `kernel.cpu.arch()` and `kernel.filesys.type()`, which are build settings.
+/// Reads `kernel.cpu.arch()`, which is a build setting.
 /// The architecture to build for, and whether the files live on a disk.
 pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<(String, bool)> {
-    let mut found: Vec<(&str, String, Box<Error>)> = Vec::new();
+    let mut found: Vec<(String, Box<Error>)> = Vec::new();
     for module in &p.modules {
         let mut table: HashMap<String, String> = HashMap::new();
         for stmt in &module.body {
@@ -39,39 +39,28 @@ pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<(String, b
             let (first, rest) = path.split_once('.').unwrap_or((&path, ""));
             let Some(base) = table.get(first) else { continue };
             let full = if rest.is_empty() { base.clone() } else { format!("{base}.{rest}") };
-            let key = match full.as_str() {
-                "kernel.cpu.arch" => "arch",
-                "kernel.filesys.type" => "fs",
-                _ => continue,
-            };
+            if full != "kernel.cpu.arch" {
+                continue;
+            }
             let value = match (c.args.len(), c.args.first().and_then(literal_str), c.keywords.is_empty()) {
                 (1, Some(v), true) => v.to_string(),
-                _ => return Err(module.err(stmt, "TypeError", format!("{full}() takes one fixed string, e.g. \"{}\"", if key == "arch" { "x86-64" } else { "fat32" }))),
+                _ => return Err(module.err(stmt, "TypeError", format!("{full}() takes one fixed string, e.g. \"x86-64\""))),
             };
-            found.push((key, value, module.err(stmt, "ValueError", "")));
+            found.push((value, module.err(stmt, "ValueError", "")));
         }
     }
 
     let mut arch = None;
-    let mut fs: Option<String> = None;
-    for (key, value, mut at) in found {
-        if key == "arch" {
-            if arch.is_some() {
-                at.msg = "kernel.cpu.arch() may appear only once in the whole OS".into();
-                return Err(at);
-            }
-            if !ARCHES.contains(&value.as_str()) {
-                at.msg = format!("unknown architecture \"{value}\"; use one of {}", ARCHES.join(", "));
-                return Err(at);
-            }
-            arch = Some(value);
-        } else {
-            if value != "fat32" {
-                at.msg = format!("filesystem \"{value}\" is not supported yet; only \"fat32\"");
-                return Err(at);
-            }
-            fs = Some(value);
+    for (value, mut at) in found {
+        if arch.is_some() {
+            at.msg = "kernel.cpu.arch() may appear only once in the whole OS".into();
+            return Err(at);
         }
+        if !ARCHES.contains(&value.as_str()) {
+            at.msg = format!("unknown architecture \"{value}\"; use one of {}", ARCHES.join(", "));
+            return Err(at);
+        }
+        arch = Some(value);
     }
     let chosen = arch.is_some();
     let mut arch = arch.unwrap_or_else(|| if host == "x86_64" { "x86-64".into() } else { host.to_string() });
@@ -98,5 +87,6 @@ pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<(String, b
             return Err(Box::new(Error::plain("main.py", "ImportError", format!("`kernel.{k}` has drivers only for x86-64, not {arch}"))));
         }
     }
-    Ok((arch, fs.is_some()))
+    // A program that imports `kernel.filesys` keeps its files on a FAT32 disk.
+    Ok((arch, p.kernel.contains("filesys")))
 }

@@ -7,7 +7,7 @@ impl<'a> Compiler<'a> {
         let place = self.place(b.m, e);
         let none = val("0", NONE);
         // Settings are read at build time by `settings()`; nothing runs for them.
-        if path == "kernel.cpu.arch" || path == "kernel.filesys.type" {
+        if path == "kernel.cpu.arch" {
             return Ok(none);
         }
         // These two need the whole disk machinery in the build.
