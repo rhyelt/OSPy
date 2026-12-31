@@ -4,6 +4,7 @@
 /* The VGA text buffer, or on a picture screen a buffer of our own that is drawn from. */
 static volatile u16 *VGA = (volatile u16 *)0xB8000;
 Framebuffer framebuffer;
+u32 acpi_rsdt;
 static int row, col, ink = 7, paper = 0;
 /* The cursor shows only while input() waits, or after screen.cursor(True). */
 static int cursor_on, typing;
@@ -72,6 +73,8 @@ static void find_screen(void) {
                 VGA = cells;
             }
         }
+        /* A copy of the ACPI root pointer, old or new style. */
+        if (tag[0] == 14 || tag[0] == 15) acpi_rsdt = tag[2 + 4];
         at += (tag[1] + 7) & ~7u;
     }
 }

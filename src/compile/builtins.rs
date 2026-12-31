@@ -48,10 +48,9 @@ impl<'a> Compiler<'a> {
             let key = self.scoped(b, e, "tolist");
             let (list, elem) = self.new_list(b, e, key, name == "set");
             let items = self.open_loop(b, &c.args[0])?;
-            if items.len() != 1 {
-                return Err(self.err(m, e, "TypeError", "use a comprehension to build a list from several values"));
-            }
-            self.push(b, e, e, &list.c, items[0].clone(), elem, name == "set")?;
+            // `zip` and `enumerate` give several values a round: they become a tuple.
+            let item = if items.len() == 1 { items[0].clone() } else { self.pair(b, e, items) };
+            self.push(b, e, e, &list.c, item, elem, name == "set")?;
             b.line("}".into());
             if name == "sorted" {
                 self.sort(b, e, &list, by, &reverse)?;
@@ -128,15 +127,7 @@ impl<'a> Compiler<'a> {
             "divmod" => {
                 let q = self.binop(b, e, ast::Operator::FloorDiv, first.clone(), args[1].clone())?;
                 let r = self.binop(b, e, ast::Operator::Mod, first, args[1].clone())?;
-                let key = self.scoped(b, e, "divmod");
-                let items = vec![q.ty, r.ty];
-                let ty = self.t.tuple(key, items);
-                let tuple = self.value(b, ty, format!("py_list({place})"));
-                for v in [q, r] {
-                    let slot = self.slot(&v);
-                    b.line(format!("py_append({}, {slot}, {place});", tuple.c));
-                }
-                Ok(tuple)
+                Ok(self.pair(b, e, vec![q, r]))
             }
             "next" => {
                 let elem = match self.kind(b, e, first.ty)? {
@@ -310,5 +301,19 @@ impl<'a> Compiler<'a> {
             }
             _ => unreachable!(),
         }
+    }
+
+    /// A tuple of values already worked out.
+    fn pair(&mut self, b: &mut Body, e: &Expr, values: Vec<Val>) -> Val {
+        let place = self.place(b.m, e);
+        let key = self.scoped(b, e, "pair");
+        let types = values.iter().map(|v| v.ty).collect();
+        let ty = self.t.tuple(key, types);
+        let tuple = self.value(b, ty, format!("py_list({place})"));
+        for v in values {
+            let slot = self.slot(&v);
+            b.line(format!("py_append({}, {slot}, {place});", tuple.c));
+        }
+        tuple
     }
 }

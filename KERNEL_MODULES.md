@@ -11,6 +11,12 @@ On x86 the CPU halts while sleeping or waiting for a key.
 ## kernel.cpu
 `arch("x86-64" | "x86" | "aarch64" | "arm" | "riscv64" | "riscv32")`, once in the whole OS. `x86`, `arm` and `riscv32` are 32-bit.
 
+## kernel.os
+`shutdown()` turns the machine off. `reboot()` restarts it. Both end the OS at once: nothing after them
+runs, `finally` blocks included.
+
+x86 uses ACPI. If a machine cannot be switched off, it says it is safe to turn off and halts.
+
 ## kernel.filesys
 ```python
 import kernel.filesys

@@ -32,7 +32,7 @@ pub struct Project {
     pub folders: Vec<String>,
 }
 
-pub const KERNEL_READY: &[&str] = &["time", "filesys", "cpu", "sound", "http", "tasks", "screen", "gui", "keyboard", "mouse"];
+pub const KERNEL_READY: &[&str] = &["time", "filesys", "cpu", "sound", "http", "tasks", "screen", "gui", "keyboard", "mouse", "os"];
 const KERNEL_PLANNED: &[&str] = &["memory", "disk"];
 
 fn error(path: &str, kind: &'static str, msg: impl Into<String>) -> Box<Error> {

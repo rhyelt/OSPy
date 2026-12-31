@@ -342,7 +342,7 @@ impl<'a> Compiler<'a> {
                 Ok(dict)
             }
             Expr::JoinedStr(j) => {
-                let mut acc = self.string(b, e, "")?;
+                let mut pieces = Vec::new();
                 for part in &j.values {
                     let piece = match part {
                         Expr::FormattedValue(f) => {
@@ -399,9 +399,13 @@ impl<'a> Compiler<'a> {
                         }
                         other => self.expr(b, other)?,
                     };
-                    acc = self.value(b, STR, format!("py_concat({}, {}, {place})", acc.c, piece.c));
+                    pieces.push(piece.c);
                 }
-                Ok(acc)
+                match pieces.len() {
+                    0 => self.string(b, e, ""),
+                    1 => Ok(val(pieces.remove(0), STR)),
+                    n => Ok(self.value(b, STR, format!("py_cat((const Str *const[]){{{}}}, {n}, {place})", pieces.join(", ")))),
+                }
             }
             Expr::Call(c) => self.call(b, e, c),
             _ => Err(self.err(m, e, "SyntaxError", "this expression is not supported yet")),

@@ -61,9 +61,6 @@ _Noreturn void py_throw(Exc e);
 _Noreturn void py_raise(const char *type, const Str *msg, const char *file, int line);
 _Noreturn void py_fail(const char *type, const char *msg, const char *file, int line);
 _Noreturn void py_halt(void);
-void py_need(_Bool set, const char *name, const char *file, int line);
-void py_enter(const char *file, int line);
-void py_leave(void);
 extern void (*py_idle)(void); /* set by kernel.tasks so that waiting runs other tasks */
 void hw_idle(void); /* halt until the next timer tick */
 void py_wait(void); /* one step of any wait: run another task, or idle the CPU */
@@ -80,6 +77,8 @@ void *py_alloc(i64 n, const char *file, int line);
 const Str *py_cstr(const char *s);
 const Str *py_str_new(const char *data, i64 n, const char *file, int line);
 const Str *py_concat(const Str *a, const Str *b, const char *file, int line);
+/* Several strings joined at once, for f-strings. */
+const Str *py_cat(const Str *const *parts, int n, const char *file, int line);
 const Str *py_repeat(const Str *a, i64 n, const char *file, int line);
 const Str *py_index(const Str *a, i64 i, const char *file, int line);
 const Str *py_slice(const Str *a, i64 lo, i64 hi, const char *file, int line);
@@ -123,8 +122,6 @@ static inline double py_s2f(u64 u) { union { double d; u64 u; } x = {.u = u}; re
 
 /* ----- lists and dicts ----- */
 List *py_list(const char *file, int line);
-void py_append(List *l, u64 v, const char *file, int line);
-u64 py_get(const List *l, i64 i, const char *file, int line);
 void py_set(List *l, i64 i, u64 v, const char *file, int line);
 List *py_list_slice(const List *l, i64 lo, i64 hi, const char *file, int line);
 List *py_list_concat(const List *a, const List *b, const char *file, int line);
@@ -195,6 +192,8 @@ void k_fs_cd(const Str *path, const char *file, int line);
 const Str *k_fs_cwd(const char *file, int line);
 _Bool k_fs_exists(const Str *path, const char *file, int line);
 _Bool k_fs_isdir(const Str *path, const char *file, int line);
+void k_os_shutdown(const char *file, int line);
+void k_os_reboot(const char *file, int line);
 void k_screen_clear(const char *file, int line);
 void k_screen_color(const Str *fg, const Str *bg, const char *file, int line);
 void k_screen_move(i64 x, i64 y, const char *file, int line);
@@ -241,9 +240,31 @@ void k_tasks_run(const char *file, int line);
 void k_tasks_pause(const char *file, int line);
 void py_run(const Str *path, const char *file, int line); /* load and run a .bin */
 
+/* ----- what compiled code does constantly, kept inline ----- */
+static inline void py_need(_Bool set, const char *name, const char *file, int line) {
+    if (!set) py_fail("NameError", name, file, line);
+}
+extern u8 py_stack[];
+static inline void py_enter(const char *file, int line) {
+    /* Stop before the stack runs into other memory, keeping room to report it. */
+    u8 *low = py_state.stack ? py_state.stack : py_stack;
+    if (++py_state.depth > 1000 || (u8 *)__builtin_frame_address(0) < low + 16384) py_fail("RecursionError", "maximum recursion depth exceeded", file, line);
+}
+static inline void py_leave(void) { py_state.depth--; }
+void py_grow(List *l, const char *file, int line);
+static inline void py_append(List *l, u64 v, const char *file, int line) {
+    if (l->len == l->cap) py_grow(l, file, line);
+    l->items[l->len++] = v;
+}
+static inline u64 py_get(const List *l, i64 i, const char *file, int line) {
+    if (i < 0) i += l->len;
+    if ((u64)i >= (u64)l->len) py_fail("IndexError", "list index out of range", file, line);
+    return l->items[i];
+}
+
 /* ----- integer maths with Python's rules ----- */
 #define OVERFLOW py_fail("OverflowError", "integer does not fit in 64 bits", file, line)
-static inline static inline i64 py_add(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_add_overflow(a, b, &r)) OVERFLOW; return r; }
+static inline i64 py_add(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_add_overflow(a, b, &r)) OVERFLOW; return r; }
 static inline i64 py_sub(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_sub_overflow(a, b, &r)) OVERFLOW; return r; }
 static inline i64 py_mul(i64 a, i64 b, const char *file, int line) { i64 r; if (__builtin_mul_overflow(a, b, &r)) OVERFLOW; return r; }
 #define PY_ZERO py_fail("ZeroDivisionError", "division or modulo by zero", file, line)

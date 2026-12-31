@@ -184,7 +184,7 @@ impl<'a> Compiler<'a> {
 
     /// `obj.field` for a class instance; new fields appear when `self.x` is assigned.
     pub(super) fn field(&mut self, b: &mut Body, node: &impl Ranged, c: usize, obj: &str, name: &str, store: bool) -> Result<(String, Ty)> {
-        let found = self.family(c).into_iter().find_map(|k| self.classes[k].fields.iter().find(|f| f.0 == name).map(|f| f.1));
+        let found = self.classes[c].family.iter().find_map(|&k| self.classes[k].fields.iter().find(|f| f.0 == name).map(|f| f.1));
         let ty = match found {
             Some(ty) => ty,
             None if store || !self.strict => {

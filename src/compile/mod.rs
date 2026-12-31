@@ -1,6 +1,6 @@
 //! Type-checks the Python subset and turns each module into C.
 
-use crate::error::{line_of, Error, Result};
+use crate::error::{Error, Result};
 use crate::project::{Module, Project};
 use crate::types::*;
 use rustpython_parser::ast::{self, Expr, Ranged, Stmt};
@@ -67,6 +67,7 @@ struct Class {
     bases: Vec<usize>,
     /// This class and its ancestors, in the order methods are looked up.
     mro: Vec<usize>,
+    family: std::rc::Rc<[usize]>,
     /// Methods defined in this class itself: name to C name.
     methods: BTreeMap<String, String>,
 }
@@ -107,6 +108,8 @@ struct Compiler<'a> {
     /// Default values: hidden global name to type.
     defaults: BTreeMap<String, Ty>,
     /// The class each method belongs to, by C name.
+    /// Where each line of each module begins.
+    line_starts: Vec<Vec<usize>>,
     method_class: HashMap<String, usize>,
     /// Numbers the functions that have no name of their own in C.
     anon: usize,
@@ -211,8 +214,9 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn place(&self, m: usize, node: &impl Ranged) -> String {
-        let module = self.m(m);
-        format!("{}, {}", c_string(&module.file), line_of(&module.src, offset(node)))
+        // Every checked operation asks for this, so the line is looked up, not counted.
+        let line = self.line_starts[m].partition_point(|&start| start <= offset(node));
+        format!("{}, {line}", c_string(&self.m(m).file))
     }
 
     pub(super) fn key(&self, m: usize, node: &impl Ranged, tag: &str) -> String {
@@ -224,27 +228,36 @@ impl<'a> Compiler<'a> {
         self.classes[class].mro.iter().find_map(|c| self.classes[*c].methods.get(name)).cloned()
     }
 
-    /// The classes whose fields an object of this class holds, in layout order.
-    /// Where a class has two bases, everything connected to it shares one layout,
-    /// so that any of those objects can stand in for any other.
-    pub(super) fn family(&self, class: usize) -> Vec<usize> {
-        let mut found = BTreeSet::from([class]);
-        loop {
-            let before = found.len();
-            for (i, k) in self.classes.iter().enumerate() {
-                if found.contains(&i) || k.bases.iter().any(|b| found.contains(b)) {
-                    found.insert(i);
-                    found.extend(&k.bases);
-                }
+    /// Works out, once, the classes whose fields an object of each class holds, in
+    /// layout order. Where a class has two bases, everything connected to it shares
+    /// one layout, so that any of those objects can stand in for any other.
+    pub(super) fn group_classes(&mut self) {
+        // Each class points towards the one that stands for its group.
+        fn root(up: &mut [usize], mut i: usize) -> usize {
+            while up[i] != i {
+                up[i] = up[up[i]];
+                i = up[i];
             }
-            if found.len() == before {
-                break;
+            i
+        }
+        let mut up: Vec<usize> = (0..self.classes.len()).collect();
+        for (i, class) in self.classes.iter().enumerate() {
+            for base in &class.bases {
+                let (x, y) = (root(&mut up, i), root(&mut up, *base));
+                up[x] = y;
             }
         }
-        if found.iter().any(|c| self.classes[*c].bases.len() > 1) {
-            found.into_iter().collect()
-        } else {
-            self.classes[class].mro.iter().rev().copied().collect()
+        let mut members = vec![Vec::new(); up.len()];
+        let mut shared = vec![false; up.len()];
+        for i in 0..up.len() {
+            let r = root(&mut up, i);
+            members[r].push(i);
+            shared[r] |= self.classes[i].bases.len() > 1;
+        }
+        for i in 0..up.len() {
+            let r = root(&mut up, i);
+            let family = if shared[r] { members[r].clone() } else { self.classes[i].mro.iter().rev().copied().collect() };
+            self.classes[i].family = family.into();
         }
     }
 
@@ -305,7 +318,7 @@ impl<'a> Compiler<'a> {
             // Inherited fields come first, so a derived object can stand in for its base.
             header.push_str(&format!("struct C{c} {{ const Desc *desc;"));
             let mut seen = HashSet::new();
-            for up in self.family(c) {
+            for &up in self.classes[c].family.clone().iter() {
                 for (name, ty) in &self.classes[up].fields {
                     if seen.insert(name.clone()) {
                         header.push_str(&format!(" {} a_{name};", self.t.c(*ty)));
@@ -653,6 +666,7 @@ pub fn compile(p: &Project) -> Result<Output> {
         thunks: Vec::new(),
         defaults: BTreeMap::new(),
         method_class: HashMap::new(),
+        line_starts: p.modules.iter().map(|m| std::iter::once(0).chain(m.src.match_indices('\n').map(|(i, _)| i + 1)).collect()).collect(),
         anon: 0,
     };
     c.declare()?;

@@ -79,7 +79,7 @@ impl<'a> Compiler<'a> {
         let kind = self.kind(b, e, obj.ty)?;
         if let K::Class(k) = kind {
             // A field holding a function can be called like a method.
-            if self.find_method(k, name).is_none() && self.family(k).iter().any(|x| self.classes[*x].fields.iter().any(|f| f.0 == name)) {
+            if self.find_method(k, name).is_none() && self.classes[k].family.iter().any(|x| self.classes[*x].fields.iter().any(|f| f.0 == name)) {
                 let (slot, ty) = self.field(b, e, k, &obj.c, name, false)?;
                 let f = self.value(b, ty, slot);
                 let args = self.raw_args(b, c)?;

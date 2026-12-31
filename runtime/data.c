@@ -2,14 +2,11 @@
 #include "runtime.h"
 
 List *py_list(const char *file, int line) { return py_alloc(sizeof(List), file, line); }
-void py_append(List *l, u64 v, const char *file, int line) {
-    if (l->len == l->cap) {
-        i64 cap = l->cap ? l->cap * 2 : 4;
-        u64 *items = py_alloc(cap * 8, file, line);
-        for (i64 i = 0; i < l->len; i++) items[i] = l->items[i];
-        l->items = items; l->cap = cap;
-    }
-    l->items[l->len++] = v;
+void py_grow(List *l, const char *file, int line) {
+    i64 cap = l->cap ? l->cap * 2 : 4;
+    u64 *items = py_alloc(cap * 8, file, line);
+    for (i64 i = 0; i < l->len; i++) items[i] = l->items[i];
+    l->items = items; l->cap = cap;
 }
 /* Anything that moves items makes the hash table stale. */
 static void forget(List *l) { l->index = 0; l->slots = l->indexed = 0; }
@@ -18,7 +15,6 @@ static i64 pos(const List *l, i64 i, const char *file, int line) {
     if (i < 0 || i >= l->len) py_fail("IndexError", "list index out of range", file, line);
     return i;
 }
-u64 py_get(const List *l, i64 i, const char *file, int line) { return l->items[pos(l, i, file, line)]; }
 void py_set(List *l, i64 i, u64 v, const char *file, int line) { l->items[pos(l, i, file, line)] = v; forget(l); }
 void py_extend(List *l, const List *more, const char *file, int line) {
     i64 n = more->len;

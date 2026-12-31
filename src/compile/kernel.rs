@@ -83,6 +83,8 @@ impl<'a> Compiler<'a> {
 /// The `kernel` functions: name, `parameter:type[=left out]`, then `>result`.
 /// Types: i int, f float, s str, b bool, L list of str.
 const TABLE: &str = "\
+os.shutdown
+os.reboot
 time.now >s
 time.time >i
 time.sleep seconds:f

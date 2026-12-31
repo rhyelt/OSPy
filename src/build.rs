@@ -15,7 +15,7 @@ macro_rules! runtime {
 /// The kernel sources are baked into the compiler.
 const RUNTIME: &[(&str, &str)] = runtime![
     "runtime.h", "x86_io.h", "core.c", "mem.c", "data.c", "input.c", "time.c", "tasks.c", "exec.c", "gen.c",
-    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c",
+    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "os.c",
     "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S", "arm32_boot.S", "riscv32_boot.S"
 ];
 
@@ -89,16 +89,23 @@ fn stamp(tool: &str, h: &mut impl Hasher) {
     meta.map(|m| (m.len(), m.modified().ok())).hash(h);
 }
 
-/// Compiles one C or assembly file, reusing the result for unchanged drivers.
+/// Compiles one C or assembly file, reusing the result when nothing it reads has changed.
 fn object(work: &Path, cache: Option<&Path>, target: &[&str], file: &str) -> Result<()> {
     let object = format!("{}.o", file.rsplit_once('.').unwrap().0);
-    let driver = RUNTIME.iter().find(|r| r.0 == file);
-    let kept = driver.and_then(|(_, text)| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (text, target, CFLAGS, RUNTIME[0].1, RUNTIME[1].1).hash(&mut h);
-        stamp("clang", &mut h);
-        Some(cache?.join(format!("{:016x}.o", h.finish())))
-    });
+    let kept = match cache {
+        Some(cache) => {
+            let text = fs::read(work.join(file)).map_err(io(&work.join(file)))?;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (file, &text, target, CFLAGS, RUNTIME[0].1, RUNTIME[1].1).hash(&mut h);
+            // The program's own files also read the header made for it.
+            if text.windows(7).any(|w| w == b"\"gen.h\"") {
+                fs::read(work.join("gen.h")).map_err(io(&work.join("gen.h")))?.hash(&mut h);
+            }
+            stamp("clang", &mut h);
+            Some(cache.join(format!("{:016x}.o", h.finish())))
+        }
+        None => None,
+    };
     if let Some(kept) = &kept {
         if fs::copy(kept, work.join(&object)).is_ok() {
             return Ok(());
@@ -113,6 +120,17 @@ fn object(work: &Path, cache: Option<&Path>, target: &[&str], file: &str) -> Res
         }
     }
     Ok(())
+}
+
+/// Every edit of a program leaves objects behind; start over before they pile up.
+fn prune(cache: &Path) {
+    let Ok(entries) = fs::read_dir(cache) else { return };
+    let objects: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "o")).collect();
+    if objects.len() > 1000 {
+        objects.iter().for_each(|p| {
+            let _ = fs::remove_file(p);
+        });
+    }
 }
 
 pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
@@ -159,7 +177,7 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     if c.uses.contains("input") {
         units.push("input.c");
     }
-    for (module, unit) in [("time", "time.c"), ("tasks", "tasks.c"), ("sound", "sound.c"), ("http", "http.c"), ("screen", "screen.c"), ("keyboard", "keyboard.c"), ("mouse", "mouse.c"), ("gui", "gui.c")] {
+    for (module, unit) in [("time", "time.c"), ("tasks", "tasks.c"), ("sound", "sound.c"), ("http", "http.c"), ("screen", "screen.c"), ("keyboard", "keyboard.c"), ("mouse", "mouse.c"), ("gui", "gui.c"), ("os", "os.c")] {
         if has(module) {
             units.push(unit);
         }
@@ -196,6 +214,9 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
         _ => &["--target=riscv64-unknown-none-elf", "-march=rv64gc", "-mabi=lp64d", "-mcmodel=medany", "-mno-relax"],
     };
     let cache = cache_dir();
+    if let Some(cache) = &cache {
+        prune(cache);
+    }
     parallel(sources.len(), |i| object(&work, cache.as_deref(), target, &sources[i]))?;
     let mut objects: Vec<String> = sources.iter().map(|f| format!("{}.o", f.rsplit_once('.').unwrap().0)).collect();
 
@@ -303,23 +324,46 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     Ok(report)
 }
 
+/// GRUB for UEFI as one file with what it needs built in, both as the small disk
+/// the firmware boots from and as a plain file for tools that copy a CD onto a stick.
+fn efi_loader(work: &Path) -> Result<()> {
+    let tool = |name: &str, other: &str| Command::new(if program_path(name).is_some() { name } else { other });
+    // Finds the CD it came from and reads the menu there.
+    write(&work.join("early.cfg"), "search --set=root --file /boot/kernel.elf\nset prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n")?;
+    let boot = work.join("iso/EFI/BOOT");
+    fs::create_dir_all(&boot).map_err(io(&boot))?;
+    let loader = boot.join("BOOTX64.EFI");
+    run(tool("grub-mkimage", "grub2-mkimage")
+        .current_dir(work)
+        .args(["-O", "x86_64-efi", "-c", "early.cfg", "-p", "/boot/grub", "-o"])
+        .arg(&loader)
+        .args(["iso9660", "search", "search_fs_file", "configfile", "normal", "multiboot2", "test", "efi_gop", "part_gpt", "part_msdos"]))?;
+    let size = fs::metadata(&loader).map_err(io(&loader))?.len() + 256 * 1024;
+    let disk = work.join("iso/efi.img");
+    fs::File::create(&disk).and_then(|f| f.set_len(size.next_multiple_of(64 * 1024))).map_err(io(&disk))?;
+    run(Command::new("mformat").arg("-i").arg(&disk).arg("::"))?;
+    run(Command::new("mmd").arg("-i").arg(&disk).args(["::/EFI", "::/EFI/BOOT"]))?;
+    run(Command::new("mcopy").arg("-i").arg(&disk).arg(&loader).arg("::/EFI/BOOT/BOOTX64.EFI"))?;
+    Ok(())
+}
+
 /// The bootable CD. GRUB's part never changes, so it is made once around an
 /// empty space and each kernel is written straight into that space.
 fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path, has_font: bool) -> Result<()> {
     // BIOS starts in text mode; UEFI has none, so it is asked for a picture screen.
-    const MENU: &str = "set timeout=0\nset default=0\nmenuentry \"ospy\" {\n  if [ \"$grub_platform\" = \"efi\" ]; then\n    insmod all_video\n    \
+    const MENU: &str = "set timeout=0\nset default=0\nmenuentry \"ospy\" {\n  if [ \"$grub_platform\" = \"efi\" ]; then\n    insmod efi_gop\n    \
         set gfxpayload=1280x800x32,1024x768x32,auto\n  else\n    set gfxpayload=text\n  fi\n  multiboot2 /boot/kernel.elf\n  boot\n}\n";
     const MARK: &[u8] = b"ospy: the kernel is written here";
     // Fedora and others call it grub2-mkrescue.
     let mkrescue = if program_path("grub-mkrescue").is_some() { "grub-mkrescue" } else { "grub2-mkrescue" };
     let platform = |name: &str| ["/usr/lib/grub", "/usr/share/grub2", "/usr/lib/grub2"].iter().map(|d| Path::new(d).join(name)).find(|d| d.is_dir());
+    let bios = platform("i386-pc");
     // UEFI boot needs GRUB's EFI files, mtools and the font. Without them, only BIOS files go on the CD.
     let efi = has_font && platform("x86_64-efi").is_some() && program_path("mformat").is_some();
-    let only = platform("i386-pc").filter(|_| !efi);
     let space = kernel.len().next_power_of_two().max(64 * 1024);
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (MENU, &only, efi, space, 3).hash(&mut h);
+    (MENU, &bios, efi, space, 4).hash(&mut h);
     stamp(mkrescue, &mut h);
     let template = cache.unwrap_or(work).join(format!("{:016x}.iso", h.finish()));
     if !template.is_file() {
@@ -330,26 +374,46 @@ fn make_iso(work: &Path, cache: Option<&Path>, kernel: &[u8], iso: &Path, has_fo
         // Through a temporary name, so another build never sees half a file.
         let tmp = template.with_extension(format!("{}", std::process::id()));
         let mut command = Command::new(mkrescue);
-        if let Some(only) = &only {
-            command.arg("-d").arg(only);
+        // Left to itself, grub-mkrescue adds every platform it has, several MB of them.
+        if let Some(bios) = &bios {
+            command.arg("-d").arg(bios);
+            if efi {
+                efi_loader(work)?;
+            }
         }
         // Only what the one menu entry needs.
         command
             .args(["--install-modules=multiboot2 normal part_acorn part_amiga part_apple part_bsd part_dfly part_dvh part_gpt part_msdos part_plan part_sun part_sunpc all_video test", "--locales=", "--fonts=", "--themes=", "-o"])
             .arg(&tmp)
             .arg(work.join("iso"));
+        if efi && bios.is_some() {
+            command.args(["--", "-boot_image", "any", "next", "-boot_image", "any", "efi_path=efi.img", "-boot_image", "isolinux", "partition_entry=gpt_basdat"]);
+        }
         run(&mut command)?;
         fs::rename(&tmp, &template).map_err(io(&template))?;
     }
-    let mut image = fs::read(&template).map_err(io(&template))?;
-    // Files start on 2048 byte boundaries.
-    let at = (0..image.len().saturating_sub(space))
-        .step_by(2048)
-        .find(|&at| image[at..].starts_with(MARK))
-        .ok_or_else(|| fail(format!("{} is damaged; delete it and build again", template.display())))?;
-    image[at..at + space].fill(0);
-    image[at..at + kernel.len()].copy_from_slice(kernel);
-    write(iso, image)
+    // Where the empty space is gets written down, so the template is searched only once.
+    let mark = template.with_extension("at");
+    let known = fs::read_to_string(&mark).ok().and_then(|t| t.parse::<u64>().ok());
+    let at = match known {
+        Some(at) => at,
+        None => {
+            let image = fs::read(&template).map_err(io(&template))?;
+            // Files start on 2048 byte boundaries.
+            let at = (0..image.len().saturating_sub(space))
+                .step_by(2048)
+                .find(|&at| image[at..].starts_with(MARK))
+                .ok_or_else(|| fail(format!("{} is damaged; delete it and build again", template.display())))?;
+            write(&mark, at.to_string())?;
+            at as u64
+        }
+    };
+    // A copy shares the unchanged blocks on filesystems that can, and only the kernel is written.
+    fs::copy(&template, iso).map_err(io(iso))?;
+    let mut block = kernel.to_vec();
+    block.resize(space, 0);
+    let file = fs::OpenOptions::new().write(true).open(iso).map_err(io(iso))?;
+    std::os::unix::fs::FileExt::write_all_at(&file, &block, at).map_err(io(iso))
 }
 
 /// Links every Python file as a program that `run()` can load: it sits in its own

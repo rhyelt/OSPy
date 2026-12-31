@@ -186,7 +186,7 @@ impl<'a> Compiler<'a> {
                             }
                             _ => {
                                 let id = self.classes.len();
-                                self.classes.push(Class { module: m, name: name.clone(), fields: Vec::new(), bases: Vec::new(), mro: vec![id], methods: BTreeMap::new() });
+                                self.classes.push(Class { module: m, name: name.clone(), fields: Vec::new(), bases: Vec::new(), mro: vec![id], family: Default::default(), methods: BTreeMap::new() });
                                 self.t.class_names.push(name.clone());
                                 self.t.class_mro.push(vec![id]);
                                 table.insert(name, Sym::Class(id));
@@ -265,6 +265,7 @@ impl<'a> Compiler<'a> {
         for id in 0..self.classes.len() {
             self.order(id, &mut Vec::new())?;
         }
+        self.group_classes();
         for (m, module) in self.p.modules.iter().enumerate() {
             for stmt in &module.body {
                 match stmt {

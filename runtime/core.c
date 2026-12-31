@@ -88,37 +88,43 @@ int py_exc_in(const char *const *names) {
     return 0;
 }
 
-void py_need(_Bool set, const char *name, const char *file, int line) {
-    if (!set) py_fail("NameError", name, file, line);
-}
-extern u8 py_stack[];
-void py_enter(const char *file, int line) {
-    /* Stop before the stack runs into other memory, keeping room to report it. */
-    u8 *low = py_state.stack ? py_state.stack : py_stack;
-    if (++py_state.depth > 1000 || (u8 *)__builtin_frame_address(0) < low + 16384) py_fail("RecursionError", "maximum recursion depth exceeded", file, line);
-}
-void py_leave(void) { py_state.depth--; }
-
 /* ----- strings ----- */
 static const Str *wrap(char *d, i64 n, const char *file, int line) {
     Str *s = py_alloc(sizeof(Str), file, line);
     s->len = n; s->data = d;
     return s;
 }
+/* A new string of n characters to be filled in: its header and text share one block. */
+static char *room(i64 n, const char *file, int line) {
+    Str *s = py_alloc(sizeof(Str) + n + 1, file, line);
+    s->len = n; s->data = (char *)(s + 1);
+    return (char *)(s + 1);
+}
+#define STRING(text) ((const Str *)(text) - 1)
 const Str *py_str_new(const char *data, i64 n, const char *file, int line) {
-    char *d = py_alloc(n + 1, file, line);
+    char *d = room(n, file, line);
     memcpy(d, data, n);
-    return wrap(d, n, file, line);
+    return STRING(d);
 }
 const Str *py_cstr(const char *s) {
     i64 n = 0; while (s[n]) n++;
     return py_str_new(s, n, "?", 0);
 }
 const Str *py_concat(const Str *a, const Str *b, const char *file, int line) {
-    char *d = py_alloc(a->len + b->len + 1, file, line);
+    char *d = room(a->len + b->len, file, line);
     memcpy(d, a->data, a->len);
     memcpy(d + a->len, b->data, b->len);
-    return wrap(d, a->len + b->len, file, line);
+    return STRING(d);
+}
+const Str *py_cat(const Str *const *parts, int n, const char *file, int line) {
+    i64 length = 0;
+    for (int i = 0; i < n; i++) length += parts[i]->len;
+    char *d = room(length, file, line), *to = d;
+    for (int i = 0; i < n; i++) {
+        memcpy(to, parts[i]->data, parts[i]->len);
+        to += parts[i]->len;
+    }
+    return STRING(d);
 }
 const Str *py_repeat(const Str *a, i64 n, const char *file, int line) {
     if (n < 0 || a->len == 0) n = 0;
