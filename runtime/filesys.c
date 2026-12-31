@@ -39,7 +39,7 @@ int fs_mount(Source source) {
     table_at = 0;
     if (!read_sector(0, b) || le16(b + 510) != 0xAA55 || le16(b + 11) != 512 || le16(b + 22)) return 0; /* FAT32 */
     /* A damaged disk must give an error, so every number here is checked before use. */
-    u32 size = b[13], total = le32(b + 32), at = le16(b + 14), copies = b[16], each = le32(b + 36), root = le32(b + 44);
+    u32 size = b[13], total = le16(b + 19) ? le16(b + 19) : le32(b + 32), at = le16(b + 14), copies = b[16], each = le32(b + 36), root = le32(b + 44);
     u64 data = at + (u64)copies * each;
     if (!size || (size & (size - 1)) || !at || !copies || copies > 2 || !each || total > fs_source.length || data >= total) return 0;
     u32 count = (total - (u32)data) / size;
@@ -457,18 +457,25 @@ static const Str *contents(const Place *p, const char *file, int line) {
 }
 
 /* Replaces a file's contents, creating it if needed. */
+/* Whether `need` clusters are free. */
+static int has_free(u64 need, const char *file, int line) {
+    for (u32 n = 0; need && n < clusters; n++)
+        if (!next_cluster(2 + (free_hint - 2 + n) % clusters, file, line)) need--;
+    return !need;
+}
+
+/* A power cut leaves either the old contents or the new: the new ones are written
+   beside the old, then the folder entry is switched over in one sector, and only
+   then is the old space given back. */
 static void save(const Str *path, const Str *s, const char *file, int line) {
     Place p;
     walk(path, &p, file, line);
     u32 lba, off;
     if (p.found && p.is_dir) py_fail("IsADirectoryError", p.full->data, file, line);
-    if (p.found) {
-        slot(p.parent, p.entry.last, &lba, &off, file, line);
-        free_chain(p.cluster, file, line);
-    } else {
-        if (!p.parent) py_fail("FileNotFoundError", p.full->data, file, line);
-        create(p.parent, p.name, p.name_len, 0x20, 0, &lba, &off, file, line);
-    }
+    if (!p.found && !p.parent) py_fail("FileNotFoundError", p.full->data, file, line);
+    u64 bytes = per_cluster * 512;
+    /* Room for the new copy (and for the folder to grow), found before anything changes. */
+    if (s->len && !has_free((s->len + bytes - 1) / bytes + 2, file, line)) py_fail("OSError", "disk is full", file, line);
     u32 first = 0, last = 0, done = 0, start = 0, waiting = 0;
     u8 b[512];
     while (done + waiting * 512 < s->len) {
@@ -494,6 +501,10 @@ static void save(const Str *path, const Str *s, const char *file, int line) {
         }
     }
     if (waiting && !transfer(start, waiting, (u8 *)s->data + done, 1)) io_fail(file, line);
+    commit(file, line); /* the new copy is on the disk before anything points at it */
+    if (p.found) {
+        if (!slot(p.parent, p.entry.last, &lba, &off, file, line)) py_fail("OSError", "the file system is damaged", file, line);
+    } else create(p.parent, p.name, p.name_len, 0x20, first, &lba, &off, file, line);
     read_or_fail(lba, b, file, line);
     u8 *e = b + off;
     e[26] = first; e[27] = first >> 8; e[20] = first >> 16; e[21] = first >> 24;
@@ -503,8 +514,11 @@ static void save(const Str *path, const Str *s, const char *file, int line) {
     for (int i = 0; i < 4; i++) e[14 + i] = born[i];
     write_or_fail(lba, b, file, line);
     commit(file, line);
+    if (p.found && p.cluster) {
+        free_chain(p.cluster, file, line);
+        commit(file, line);
+    }
 }
-
 File *py_open(const Str *path, const Str *mode, const char *file, int line) {
     char m = mode->len ? mode->data[0] : 'r';
     if ((m != 'r' && m != 'w' && m != 'a') || mode->len > 2 || (mode->len == 2 && mode->data[1] != 't'))
@@ -588,6 +602,7 @@ void k_fs_mkdir(const Str *dir, const Str *name, const char *file, int line) {
         e[26] = to; e[27] = to >> 8; e[20] = to >> 16; e[21] = to >> 24;
     }
     write_or_fail(sector_of(c, 0), b, file, line);
+    commit(file, line);
     create(p.parent, p.name, p.name_len, 0x10, c, &lba, &off, file, line);
     commit(file, line);
 }
@@ -597,8 +612,9 @@ void k_fs_rmfile(const Str *path, const char *file, int line) {
     walk(path, &p, file, line);
     if (!p.found) py_fail("FileNotFoundError", p.full->data, file, line);
     if (p.is_dir) py_fail("IsADirectoryError", p.full->data, file, line);
-    free_chain(p.cluster, file, line);
     erase(p.parent, &p.entry, file, line);
+    flush_disk();
+    free_chain(p.cluster, file, line);
     commit(file, line);
 }
 
@@ -611,8 +627,9 @@ void k_fs_rmdir(const Str *path, const char *file, int line) {
     Entry inside;
     u32 i = 0;
     if (next_entry(p.cluster, &i, &inside, file, line)) py_fail("OSError", "folder is not empty", file, line);
-    free_chain(p.cluster, file, line);
     erase(p.parent, &p.entry, file, line);
+    flush_disk();
+    free_chain(p.cluster, file, line);
     commit(file, line);
 }
 
@@ -655,10 +672,7 @@ _Bool k_fs_isdir(const Str *path, const char *file, int line) { Place p; walk(pa
 /* ----- for the installer ----- */
 /* Whether a file of this size, and a few folders for it, will still fit. */
 int fs_room(u64 bytes) {
-    u64 need = bytes / (per_cluster * 512) + 8;
-    for (u32 c = 2; need && c - 2 < clusters; c++)
-        if (!next_cluster(c, "boot", 0)) need--;
-    return !need;
+    return has_free(bytes / (per_cluster * 512) + 8, "boot", 0);
 }
 void fs_sync(const char *file, int line) { commit(file, line); }
 int fs_exists(const Str *path) {
