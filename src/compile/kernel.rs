@@ -131,7 +131,7 @@ mouse.y >i
 mouse.left >b
 mouse.right >b
 mouse.middle >b
-gui.start width:i=800 height:i=600
+gui.start width:i=0 height:i=0
 gui.stop
 gui.show
 gui.fps limit:i
@@ -142,6 +142,8 @@ gui.line x0:i y0:i x1:i y1:i color:i
 gui.circle x:i y:i radius:i color:i
 gui.text x:i y:i text:s color:i=16777215 scale:i=1
 gui.text_width text:s scale:i=1 >i
+gui.text_height scale:i=1 >i
+gui.font path:s
 gui.get x:i y:i >i
 gui.rgb r:i g:i b:i >i
 gui.frame x:i y:i width:i height:i color:i

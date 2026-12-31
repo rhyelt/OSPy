@@ -17,7 +17,7 @@ macro_rules! runtime {
 const RUNTIME: &[(&str, &str)] = runtime![
     "runtime.h", "x86_io.h", "usb.h", "disk.h",
     "runtime.h", "x86_io.h", "core.c", "mem.c", "data.c", "input.c", "time.c", "tasks.c", "exec.c", "gen.c",
-    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "os.c", "disk.c", "install.c", "usb.c", "usbinfo.c", "xhci.c", "oldusb.c", "pci.c", "keys.c",
+    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "png.c", "os.c", "disk.c", "install.c", "usb.c", "usbinfo.c", "xhci.c", "oldusb.c", "pci.c", "keys.c",
     "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "serial.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S", "arm32_boot.S", "riscv32_boot.S"
 ];
 
@@ -174,11 +174,14 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     };
     units.extend(["core.c", "mem.c", "data.c", "exec.c", "gen.c"]);
     // Without the font a UEFI screen would stay blank, so such an ISO boots through BIOS only.
-    let font = x86.then(font::load).flatten();
-    if x86 {
+    let font = (x86 || has("gui")).then(font::load).flatten();
+    if x86 || has("gui") {
         let rows: Vec<String> = font.unwrap_or([[0; 16]; 95]).iter().map(|g| format!("{{{}}}", g.map(|b| b.to_string()).join(","))).collect();
         write(&work.join("font.c"), format!("const unsigned char py_font[95][16] = {{{}}};\n", rows.join(",")))?;
         units.push("font.c");
+    }
+    if has("gui") {
+        units.push("png.c");
     }
     // Without a filesystem type, the folder's files live in memory.
     units.push(if on_disk { "filesys.c" } else { "ramfs.c" });
@@ -331,10 +334,19 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
             "riscv32" => "riscv32 -M virt -bios none",
             _ => "riscv64 -M virt -bios none",
         };
-        let mut qemu = format!("qemu-system-{machine} -nographic -kernel {elf}");
-        if out.join("disk.img").is_file() && on_disk {
+        // A window for graphics, with a USB keyboard and mouse in it; otherwise the terminal is enough.
+        let screen = if has("gui") { "-serial stdio -device ramfb" } else { "-nographic" };
+        let mut qemu = format!("qemu-system-{machine} {screen} -kernel {elf}");
+        let disk_here = out.join("disk.img").is_file() && on_disk;
+        if has("gui") || disk_here {
+            qemu.push_str(" -device qemu-xhci,id=x");
+        }
+        if has("gui") {
+            qemu.push_str(" -device usb-kbd -device usb-mouse");
+        }
+        if disk_here {
             // These machines have no disk of their own: the files are on a USB drive.
-            qemu.push_str(&format!(" -device qemu-xhci,id=x -drive file={},format=raw,if=none,id=d -device usb-storage,drive=d", out.join("disk.img").display()));
+            qemu.push_str(&format!(" -drive file={},format=raw,if=none,id=d -device usb-storage,drive=d", out.join("disk.img").display()));
         }
         return Ok(format!("Built {elf} ({arch})\n{summary}\nRun:  {qemu}"));
     }

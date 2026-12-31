@@ -1,22 +1,62 @@
-/* kernel.gui: pixel graphics on the Bochs/VirtualBox display adapter.
- * Drawing goes to a back buffer; gui.show() puts it on the screen. */
+/* kernel.gui: pixel graphics. Drawing goes to a back buffer; gui.show() puts it on the screen.
+ * The screen is the firmware's or a Bochs/VirtualBox adapter on a PC, and QEMU's "ramfb" elsewhere. */
+#include "runtime.h"
+#if defined(__x86_64__) || defined(__i386__)
 #include "x86_io.h"
+#define PC 1
+#endif
 
-#define MAXW 1280
-#define MAXH 1024
-__attribute__((section(".heap"), aligned(16))) static u32 back[MAXW * MAXH];
-/* What the screen currently shows, so show() writes only the rows that changed. */
-__attribute__((section(".heap"), aligned(16))) static u32 front[MAXW * MAXH];
+#define MAXW 1920
+#define MAXH 1200
+#define GLYPH_W 32
+#define GLYPH_H 64
+/* The back buffer, and what the screen shows now, so that show() writes only what changed.
+   On ramfb the second one is the screen itself. */
+static u32 *back, *front;
+static i64 room; /* pixels each holds */
 static int redraw;
 static u64 frame_us = 1000000 / 60, next_frame;
-__attribute__((section(".heap"))) static u8 font[256 * 32];
 static volatile u32 *screen;
-static int width, height, saved;
+static int width, height;
 /* Pixels from one screen row to the next. */
 static int stride;
+/* The characters 32 to 126: how much of each pixel is ink. */
+__attribute__((section(".heap"))) static u8 glyphs[95 * GLYPH_W * GLYPH_H];
+static int glyph_w = 8, glyph_h = 16;
+/* Where print() writes next. */
+static int print_x, print_y;
 
 __attribute__((weak)) void mouse_bounds(int w, int h, int cell_x, int cell_y) { (void)w; (void)h; (void)cell_x; (void)cell_y; }
-
+static void need(const char *file, int line) {
+    if (!screen) py_fail("RuntimeError", "call gui.start() first", file, line);
+}
+static void copy(volatile u32 *to, const u32 *from, u32 words) {
+#ifdef PC
+    __asm__ volatile("rep movsl" : "+S"(from), "+D"(to), "+c"(words) : : "memory");
+#else
+    while (words--) *to++ = *from++;
+#endif
+}
+static void spread(u32 *to, u32 c, u32 n) {
+#ifdef PC
+    __asm__ volatile("rep stosl" : "+D"(to), "+c"(n) : "a"(c) : "memory");
+#else
+    while (n--) *to++ = c;
+#endif
+}
+/* Puts the changed rows of the back buffer on the screen. */
+static void present(void) {
+    for (int y = 0; y < height; y++) {
+        u32 *row = back + y * width, *seen = front + y * width;
+        int x = 0;
+        while (!redraw && x < width && row[x] == seen[x]) x++;
+        if (x == width) continue;
+        copy(screen + y * stride + x, row + x, width - x);
+        if (screen != front) copy(seen + x, row + x, width - x);
+    }
+    redraw = 0;
+}
+#ifdef PC
 static void dispi(u16 reg, u16 value) { outw(0x1CE, reg); outw(0x1CF, value); }
 static void vga(u16 port, u8 index, u8 value) { outb(port, index); outb(port + 1, value); }
 
@@ -44,60 +84,213 @@ static void registers(int restore) {
     outb(0x3C0, 0x20); /* turn the picture back on */
 }
 
-/* The text font lives in video memory plane 2; keep a copy to draw with and to restore. */
-static void font_copy(int restore) {
+/* The text font lives in video memory plane 2: restore=0 reads it into `rom` and keeps a copy
+   of the whole plane, restore=1 puts the plane back. */
+static void font_copy(int restore, u8 (*rom)[16]) {
+    __attribute__((section(".heap"))) static u8 plane[256 * 32];
     volatile u8 *mem = (volatile u8 *)0xA0000;
     vga(0x3C4, 2, 0x04); vga(0x3C4, 4, 0x07);
     vga(0x3CE, 4, 0x02); vga(0x3CE, 5, 0x00); vga(0x3CE, 6, 0x04);
-    for (int i = 0; i < 256 * 32; i++) if (restore) mem[i] = font[i]; else font[i] = mem[i];
+    for (int i = 0; i < 256 * 32; i++) if (restore) mem[i] = plane[i]; else plane[i] = mem[i];
     vga(0x3C4, 2, 0x03); vga(0x3C4, 4, 0x03);
     vga(0x3CE, 4, 0x00); vga(0x3CE, 5, 0x10); vga(0x3CE, 6, 0x0E);
+    if (rom)
+        for (int c = 0; c < 95; c++)
+            for (int r = 0; r < 16; r++) rom[c][r] = plane[(c + 32) * 32 + r];
 }
 
+#endif
+static void default_font(void) {
+    glyph_w = 8, glyph_h = 16;
+    for (int c = 0; c < 95; c++)
+        for (int r = 0; r < 16; r++) {
+#ifdef PC
+            static u8 rom[95][16]; /* a BIOS machine's own font, read before graphics replace it */
+            static int read;
+            if (!read && !framebuffer.base) { font_copy(0, rom); read = 1; }
+            u8 bits = framebuffer.base ? py_font[c][r] : rom[c][r];
+#else
+            u8 bits = py_font[c][r];
+#endif
+            for (int x = 0; x < 8; x++) glyphs[c * 128 + r * 8 + x] = bits & (0x80 >> x) ? 255 : 0;
+        }
+}
+static u32 blend(u32 under, u32 over, u32 a) {
+    if (a >= 255) return over;
+    u32 rb = ((over & 0xFF00FF) * a + (under & 0xFF00FF) * (255 - a)) >> 8;
+    u32 g = ((over & 0x00FF00) * a + (under & 0x00FF00) * (255 - a)) >> 8;
+    return (rb & 0xFF00FF) | (g & 0x00FF00);
+}
+static void fill(i64 x, i64 y, i64 w, i64 h, u32 c);
+static void glyph(i64 x, i64 y, u8 c, u32 color, int k) {
+    if (c < 32 || c > 126) return;
+    const u8 *ink = glyphs + (c - 32) * glyph_w * glyph_h;
+    for (int r = 0; r < glyph_h; r++)
+        for (int i = 0; i < glyph_w; i++) {
+            u8 a = *ink++;
+            if (!a) continue;
+            if (a == 255) fill(x + i * k, y + r * k, k, k, color);
+            else
+                for (i64 v = y + r * k; v < y + r * k + k; v++)
+                    for (i64 u = x + i * k; u < x + i * k + k; u++)
+                        if (u >= 0 && v >= 0 && u < width && v < height) back[v * width + u] = blend(back[v * width + u], color, a);
+        }
+}
+/* print() and input() while graphics are on: a plain console over whatever is drawn. */
+static void print_char(char c) {
+    if (c == '\n') print_x = 0, print_y += glyph_h;
+    else if (c == '\r') print_x = 0;
+    else if (c == '\b') print_x -= print_x >= glyph_w ? glyph_w : 0;
+    else if (c == '\t') print_x += glyph_w * (8 - print_x / glyph_w % 8);
+    else {
+        if (print_x + glyph_w > width) print_x = 0, print_y += glyph_h;
+    }
+    int bottom = height - height % glyph_h; /* whole lines only, so scrolling cuts none in half */
+    if (print_y + glyph_h > bottom) {
+        int up = print_y + glyph_h - bottom;
+        __builtin_memmove(back, back + (u64)up * width, (u64)(height - up) * width * 4);
+        fill(0, height - up, width, up, 0);
+        print_y -= up;
+        present();
+    }
+    if ((u8)c < 32) return;
+    fill(print_x, print_y, glyph_w, glyph_h, 0);
+    glyph(print_x, print_y, c, 0xFFFFFF, 1);
+    for (int r = 0; r < glyph_h; r++) {
+        u64 at = (u64)(print_y + r) * width + print_x;
+        copy(screen + (u64)(print_y + r) * stride + print_x, back + at, glyph_w);
+        if (screen != front) copy(front + at, back + at, glyph_w);
+    }
+    print_x += glyph_w;
+}
+/* Both buffers, from the heap: they cost nothing until graphics are used. */
+static void buffers(int w, int h, const char *file, int line) {
+    if ((i64)w * h <= room) return;
+    room = 0;
+    back = py_alloc_pixels((i64)w * h * 4, file, line);
+    front = py_alloc_pixels((i64)w * h * 4, file, line);
+    room = (i64)w * h;
+}
+#ifdef PC
+static int saved;
 static void text_mode(void) {
     if (!screen) return;
+    py_draw_char = 0;
     if (framebuffer.base) text_repaint();
     else {
         dispi(4, 0);
         registers(1);
-        font_copy(1);
+        font_copy(1, 0);
     }
     screen = 0;
     py_before_crash = 0;
     mouse_bounds(640, 400, 8, 16);
     hw_clear();
 }
-static void need(const char *file, int line) {
-    if (!screen) py_fail("RuntimeError", "call gui.start() first", file, line);
-}
-
-void k_gui_start(i64 w, i64 h, const char *file, int line) {
-    if (w < 320 || h < 200 || w > MAXW || h > MAXH || w % 8) py_fail("ValueError", "size must be 320x200 to 1280x1024, width in steps of 8", file, line);
+/* Sets width, height and stride and returns the screen; 0 by 0 asks for all of it. */
+static volatile u32 *display(int w, int h, const char *file, int line) {
     if (framebuffer.base) {
         /* UEFI already set the screen up; draw in the middle of it. */
+        if (!w) w = framebuffer.width > MAXW ? MAXW : framebuffer.width, h = framebuffer.height > MAXH ? MAXH : framebuffer.height;
         if (framebuffer.bpp != 32 || (u32)w > framebuffer.width || (u32)h > framebuffer.height)
             py_fail("ValueError", "that size does not fit this screen", file, line);
-        width = (int)w; height = (int)h; stride = framebuffer.pitch / 4;
-        for (int c = 32; c < 127; c++) for (int r = 0; r < 16; r++) font[c * 32 + r] = py_font[c - 32][r];
+        buffers(w, h, file, line);
+        width = w; height = h; stride = framebuffer.pitch / 4;
         text_repaint();
-        screen = (volatile u32 *)framebuffer.base + (framebuffer.height - height) / 2 * stride + (framebuffer.width - width) / 2;
-    } else {
-        static const struct { u16 vendor, device; u8 bar; } cards[] = {{0x1234, 0x1111, 0x10}, {0x80EE, 0xBEEF, 0x10}, {0x15AD, 0x0405, 0x14}};
-        u32 base = 0;
-        for (int i = 0; i < 3 && !base; i++) {
-            u32 pci = pci_find(cards[i].vendor, cards[i].device);
-            if (pci) base = pci_read(pci, cards[i].bar) & ~15u;
-        }
-        if (!base) py_fail("OSError", "no supported display adapter for graphics", file, line);
-        if (!saved) { registers(0); font_copy(0); saved = 1; }
-        width = stride = (int)w; height = (int)h;
-        dispi(4, 0);
-        dispi(1, width); dispi(2, height); dispi(3, 32);
-        dispi(4, 0x41); /* enabled, linear frame buffer */
-        screen = (volatile u32 *)(__UINTPTR_TYPE__)base;
+        return (volatile u32 *)framebuffer.base + (framebuffer.height - height) / 2 * stride + (framebuffer.width - width) / 2;
     }
-    redraw = 1;
+    if (!w) w = 1280, h = 800;
+    if (w % 8) py_fail("ValueError", "the width must go in steps of 8", file, line);
+    static const struct { u16 vendor, device; u8 bar; } cards[] = {{0x1234, 0x1111, 0x10}, {0x80EE, 0xBEEF, 0x10}, {0x15AD, 0x0405, 0x14}};
+    u32 base = 0;
+    for (int i = 0; i < 3 && !base; i++) {
+        u32 pci = pci_find(cards[i].vendor, cards[i].device);
+        if (pci) base = pci_read(pci, cards[i].bar) & ~15u;
+    }
+    if (!base) py_fail("OSError", "no supported display adapter for graphics", file, line);
+    buffers(w, h, file, line);
+    if (!saved) { registers(0); saved = 1; }
+    default_font(); /* reads the BIOS font while text mode still holds it */
+    width = stride = w; height = h;
+    dispi(4, 0);
+    dispi(1, width); dispi(2, height); dispi(3, 32);
+    dispi(4, 0x41); /* enabled, linear frame buffer */
+    return (volatile u32 *)(__UINTPTR_TYPE__)base;
+}
+#else
+/* QEMU's "ramfb": a picture in ordinary memory, described to the machine through its fw_cfg device. */
+#ifdef __riscv
+#define FWCFG 0x10100000UL
+#else
+#define FWCFG 0x09020000UL
+#endif
+static u32 cfg(int bytes) {
+    u32 v = 0;
+    while (bytes--) v = v << 8 | *(volatile u8 *)FWCFG;
+    return v;
+}
+static void cfg_select(u16 key) { *(volatile u16 *)(FWCFG + 8) = __builtin_bswap16(key); }
+static int ramfb_key(void) {
+    cfg_select(0);
+    if (cfg(4) != 0x51454D55) return 0; /* "QEMU" */
+    cfg_select(0x19);                   /* the list of files */
+    for (u32 n = cfg(4); n--;) {
+        cfg(4);
+        int key = cfg(2), same = 1;
+        cfg(2);
+        for (int i = 0; i < 56; i++) {
+            char c = cfg(1);
+            if (i < 10) same &= c == "etc/ramfb"[i];
+        }
+        if (same) return key;
+    }
+    return 0;
+}
+static volatile u32 *display(int w, int h, const char *file, int line) {
+    if (!w) w = 1280, h = 800;
+    int key = ramfb_key();
+    if (!key) py_fail("OSError", "no display: start QEMU with -device ramfb", file, line);
+    buffers(w, h, file, line);
+    width = stride = w; height = h;
+    static struct __attribute__((packed, aligned(8))) { u64 address; u32 fourcc, flags, width, height, stride; } config;
+    static volatile struct __attribute__((aligned(8))) { u32 control, length; u64 address; } dma;
+    config.address = __builtin_bswap64((__UINTPTR_TYPE__)front);
+    config.fourcc = __builtin_bswap32(0x34325258); /* XR24 */
+    config.width = __builtin_bswap32(w);
+    config.height = __builtin_bswap32(h);
+    config.stride = __builtin_bswap32(w * 4);
+    dma.control = __builtin_bswap32((u32)key << 16 | 0x18); /* choose it, then write */
+    dma.length = __builtin_bswap32(28); /* without the padding at the end */
+    dma.address = __builtin_bswap64((__UINTPTR_TYPE__)&config);
+    u64 at = (__UINTPTR_TYPE__)&dma;
+    __sync_synchronize();
+    *(volatile u32 *)(FWCFG + 16) = __builtin_bswap32(at >> 32);
+    *(volatile u32 *)(FWCFG + 20) = __builtin_bswap32((u32)at);
+    while (__builtin_bswap32(dma.control) & ~1u) {}
+    if (dma.control) py_fail("OSError", "the display did not take that size", file, line);
+    return front;
+}
+/* The serial console stays as it was; only the picture stops being drawn on. */
+static void text_mode(void) {
+    py_draw_char = 0;
+    screen = 0;
+    mouse_bounds(640, 400, 8, 16);
+}
+#endif
+
+void k_gui_start(i64 w, i64 h, const char *file, int line) {
+    if ((w || h) && (w < 320 || h < 200 || w > MAXW || h > MAXH))
+        py_fail("ValueError", "size must be 320x200 to 1920x1200, or 0 for the whole screen", file, line);
+    py_draw_char = 0;
+    screen = 0;
+    volatile u32 *to = display((int)w, (int)h, file, line);
+    default_font();
+#ifdef PC
     py_before_crash = text_mode; /* crash messages must be readable */
+#endif
+    screen = to;
+    redraw = 1;
+    py_draw_char = print_char;
     mouse_bounds(width, height, 1, 1);
     k_gui_clear(0, file, line);
     k_gui_show(file, line);
@@ -109,18 +302,7 @@ void k_gui_show(const char *file, int line) {
     while (hw_us() < next_frame) py_wait();
     u64 now = hw_us();
     next_frame = (now - next_frame < frame_us ? next_frame : now) + frame_us;
-    for (int y = 0; y < height; y++) {
-        u32 *row = back + y * width, *seen = front + y * width;
-        int x = 0;
-        while (!redraw && x < width && row[x] == seen[x]) x++;
-        if (x == width) continue;
-        u32 words = width - x;
-        const u32 *from = row + x;
-        volatile u32 *to = screen + y * stride + x;
-        for (int i = x; i < width; i++) seen[i] = row[i];
-        __asm__ volatile("rep movsl" : "+S"(from), "+D"(to), "+c"(words) : : "memory");
-    }
-    redraw = 0;
+    present();
 }
 void k_gui_fps(i64 limit, const char *file, int line) {
     if (limit < 0 || limit > 1000) py_fail("ValueError", "fps must be 0 (no limit) to 1000", file, line);
@@ -134,8 +316,7 @@ static void span(i64 x0, i64 x1, i64 y, u32 c) {
     if (x0 < 0) x0 = 0;
     if (x1 > width) x1 = width;
     if (x0 >= x1) return;
-    u32 *to = back + y * width + x0, n = (u32)(x1 - x0);
-    __asm__ volatile("rep stosl" : "+D"(to), "+c"(n) : "a"(c) : "memory");
+    spread(back + y * width + x0, c, (u32)(x1 - x0));
 }
 static void fill(i64 x, i64 y, i64 w, i64 h, u32 c) {
     i64 y1 = y + h > height ? height : y + h;
@@ -177,7 +358,11 @@ void k_gui_frame(i64 x, i64 y, i64 w, i64 h, i64 color, const char *file, int li
     fill(x, y, 1, h, (u32)color);
     fill(x + w - 1, y, 1, h, (u32)color);
 }
-void k_gui_clear(i64 color, const char *file, int line) { need(file, line); fill(0, 0, width, height, (u32)color); }
+void k_gui_clear(i64 color, const char *file, int line) {
+    need(file, line);
+    fill(0, 0, width, height, (u32)color);
+    print_x = print_y = 0; /* print() starts again at the top */
+}
 void k_gui_line(i64 x0, i64 y0, i64 x1, i64 y1, i64 color, const char *file, int line) {
     need(file, line);
     sane(x0, y0, file, line);
@@ -251,16 +436,12 @@ void k_gui_text(i64 x, i64 y, const Str *s, i64 color, i64 scale, const char *fi
     int k = scale_of(scale, file, line);
     i64 at = x;
     for (i64 i = 0; i < s->len; i++) {
-        if (s->data[i] == '\n') { at = x; y += 16 * k; continue; }
-        if (at < width && y < height)
-            for (int r = 0; r < 16; r++) {
-                u8 bits = font[(u8)s->data[i] * 32 + r];
-                for (int c = 0; c < 8; c++) if (bits & (0x80 >> c)) fill(at + c * k, y + r * k, k, k, (u32)color);
-            }
-        at += 8 * k;
+        if (s->data[i] == '\n') { at = x; y += glyph_h * k; continue; }
+        if (at < width && y < height) glyph(at, y, s->data[i], (u32)color, k);
+        at += glyph_w * k;
     }
 }
-/* How wide text() draws the longest line. */
+/* How wide text() draws the longest line, and how tall it draws one. */
 i64 k_gui_text_width(const Str *s, i64 scale, const char *file, int line) {
     int k = scale_of(scale, file, line);
     i64 longest = 0, n = 0;
@@ -268,8 +449,9 @@ i64 k_gui_text_width(const Str *s, i64 scale, const char *file, int line) {
         n = s->data[i] == '\n' ? 0 : n + 1;
         if (n > longest) longest = n;
     }
-    return longest * 8 * k;
+    return longest * glyph_w * k;
 }
+i64 k_gui_text_height(i64 scale, const char *file, int line) { return glyph_h * scale_of(scale, file, line); }
 /* A picture written as rows of characters: spaces and dots are see-through. */
 void k_gui_sprite(i64 x, i64 y, const List *rows, i64 color, i64 scale, const char *file, int line) {
     need(file, line);
@@ -281,25 +463,58 @@ void k_gui_sprite(i64 x, i64 y, const List *rows, i64 color, i64 scale, const ch
             if (row->data[c] != ' ' && row->data[c] != '.') fill(x + c * k, y + r * k, k, k, (u32)color);
     }
 }
-static u32 le32(const u8 *p) { return p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24; }
-/* Draws a 24 or 32 bit uncompressed BMP file. */
+/* Pictures already read, until a file changes. */
+static struct { const Str *path; u32 *pixels; int w, h; u32 changes; } pictures[16];
+static const u32 *picture(const Str *path, int *w, int *h, const char *file, int line) {
+    static int next;
+    for (int i = 0; i < 16; i++)
+        if (pictures[i].path && pictures[i].changes == py_file_changes && !py_str_cmp(pictures[i].path, path)) {
+            *w = pictures[i].w, *h = pictures[i].h;
+            return pictures[i].pixels;
+        }
+    u32 *pixels = py_picture(k_fs_read(path, file, line), w, h, file, line);
+    /* What is kept stays under 8 MiB, apart from a single larger picture. */
+    static i64 kept;
+    if (kept + (i64)*w * *h > 2 << 20) {
+        __builtin_memset(pictures, 0, sizeof pictures);
+        kept = 0;
+    }
+    kept += (i64)*w * *h;
+    int i = next++ % 16;
+    pictures[i].path = path, pictures[i].pixels = pixels, pictures[i].w = *w, pictures[i].h = *h, pictures[i].changes = py_file_changes;
+    return pixels;
+}
+/* Draws a PNG or BMP file; see-through parts of a PNG let the drawing below show. */
 void k_gui_image(i64 x, i64 y, const Str *path, const char *file, int line) {
     need(file, line);
     sane(x, y, file, line);
-    const Str *data = k_fs_read(path, file, line);
-    const u8 *d = (const u8 *)data->data;
-    if (data->len < 54 || d[0] != 'B' || d[1] != 'M') py_fail("ValueError", "not a BMP file", file, line);
-    u32 start = le32(d + 10), packed = le32(d + 30), bytes = d[28] / 8;
-    int w = (int)le32(d + 18), h = (int)le32(d + 22), bottom_up = h > 0;
-    if (h < 0) h = -h;
-    if ((bytes != 3 && bytes != 4) || d[29] || (packed && !(packed == 3 && bytes == 4)) || w < 1 || h < 1 || w > 8192 || h > 8192)
-        py_fail("ValueError", "only 24 or 32 bit uncompressed BMP is supported", file, line);
-    u32 stride = (w * bytes + 3) & ~3u;
-    if (start > (u64)data->len || (u64)stride * h > (u64)data->len - start) py_fail("ValueError", "BMP file is cut short", file, line);
-    for (int r = 0; r < h; r++) {
-        const u8 *p = d + start + (u64)stride * (bottom_up ? h - 1 - r : r);
-        for (int c = 0; c < w; c++, p += bytes) dot(x + c, y + r, p[0] | p[1] << 8 | p[2] << 16);
-    }
+    int w, h;
+    const u32 *p = picture(path, &w, &h, file, line);
+    for (int r = 0; r < h; r++)
+        for (int c = 0; c < w; c++, p++)
+            if (*p >> 24 && x + c >= 0 && y + r >= 0 && x + c < width && y + r < height) {
+                u32 *to = back + (y + r) * width + x + c;
+                *to = blend(*to, *p & 0xFFFFFF, *p >> 24);
+            }
+}
+/* A font is a picture of the characters 32 to 126 in 16 columns and 6 rows. The top left
+   pixel is the paper; how far a pixel is from it is how much ink it has. "" is the built-in one. */
+void k_gui_font(const Str *path, const char *file, int line) {
+    need(file, line);
+    if (!path->len) { default_font(); return; }
+    int w, h;
+    const u32 *p = picture(path, &w, &h, file, line);
+    int gw = w / 16, gh = h / 6;
+    if (w % 16 || h % 6 || gw < 1 || gh < 1 || gw > GLYPH_W || gh > GLYPH_H)
+        py_fail("ValueError", "a font picture is 16 characters wide and 6 tall, each at most 32 by 64", file, line);
+    u32 paper = p[0];
+    int most = 1;
+#define INK(v) ({ u32 q = (v); int n = 0; for (int s = 0; s < 32; s += 8) { int e = (int)(q >> s & 255) - (int)(paper >> s & 255); if (e < 0) e = -e; if (e > n) n = e; } n; })
+    for (int i = 0; i < w * h; i++) if (INK(p[i]) > most) most = INK(p[i]);
+    glyph_w = gw, glyph_h = gh;
+    for (int c = 0; c < 95; c++)
+        for (int r = 0; r < gh; r++)
+            for (int i = 0; i < gw; i++) glyphs[(c * gh + r) * gw + i] = INK(p[(c / 16 * gh + r) * w + c % 16 * gw + i]) * 255 / most;
 }
 i64 k_gui_width(const char *file, int line) { need(file, line); return width; }
 i64 k_gui_height(const char *file, int line) { need(file, line); return height; }

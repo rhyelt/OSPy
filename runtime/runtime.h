@@ -232,6 +232,8 @@ void k_gui_line(i64 x0, i64 y0, i64 x1, i64 y1, i64 color, const char *file, int
 void k_gui_circle(i64 x, i64 y, i64 r, i64 color, const char *file, int line);
 void k_gui_text(i64 x, i64 y, const Str *s, i64 color, i64 scale, const char *file, int line);
 i64 k_gui_text_width(const Str *s, i64 scale, const char *file, int line);
+i64 k_gui_text_height(i64 scale, const char *file, int line);
+void k_gui_font(const Str *path, const char *file, int line);
 i64 k_gui_get(i64 x, i64 y, const char *file, int line);
 i64 k_gui_rgb(i64 r, i64 g, i64 b, const char *file, int line);
 void k_gui_frame(i64 x, i64 y, i64 w, i64 h, i64 color, const char *file, int line);
@@ -318,3 +320,12 @@ static inline void *py_obj(const void *p, const char *message, const char *file,
     if (!p) py_fail("AttributeError", message, file, line);
     return (void *)p;
 }
+
+/* ----- graphics ----- */
+extern const u8 py_font[95][16];
+extern void (*py_draw_char)(char); /* set while graphics are on: print() draws with it */
+extern u32 py_file_changes;        /* goes up whenever a file or the current folder changes */
+void *py_alloc_pixels(i64 n, const char *file, int line); /* never searched for pointers */
+u32 *py_picture(const Str *data, int *w, int *h, const char *file, int line); /* a PNG or BMP as 0xAARRGGBB */
+void k_gui_clear(i64 color, const char *file, int line);
+void k_gui_show(const char *file, int line);

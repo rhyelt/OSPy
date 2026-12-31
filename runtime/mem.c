@@ -39,11 +39,16 @@ static void mark_word(word w) {
 static void scan(const u8 *from, const u8 *to) {
     for (const word *p = (const word *)(((word)from + sizeof(word) - 1) & ~(word)(sizeof(word) - 1)); (const u8 *)(p + 1) <= to; p++) mark_word(*p);
 }
+/* Pixel buffers are marked so: searching megabytes of colors would be slow and keep garbage. */
+#define PIXELS ((Block *)1)
+static void trace(Block *b) {
+    if (b->next != PIXELS) scan((u8 *)b + GRAIN, (u8 *)b + (u64)b->units * GRAIN);
+}
 static void drain(void) {
     while (top_mark) {
         u32 u = marks[--top_mark];
         Block *b = block_at(u);
-        scan((u8 *)b + GRAIN, (u8 *)b + (u64)b->units * GRAIN);
+        trace(b);
     }
 }
 
@@ -71,7 +76,7 @@ static void collect(void) {
         overflowed = 0;
         for (u32 u = 0; u < UNITS; u += block_at(u)->units)
             if (block_at(u)->state == MARKED) {
-                scan((u8 *)block_at(u) + GRAIN, (u8 *)block_at(u) + (u64)block_at(u)->units * GRAIN);
+                trace(block_at(u));
                 drain();
             }
     }
@@ -103,6 +108,7 @@ static void *take(u32 need) {
             b->units = need;
         } else *link = b->next;
         b->state = USED;
+        b->next = 0;
         u8 *data = (u8 *)b + GRAIN;
         __builtin_memset(data, 0, (__SIZE_TYPE__)(b->units - 1) * GRAIN);
         return data;
@@ -128,4 +134,9 @@ void *py_alloc(i64 n, const char *file, int line) {
         if (p) return p;
     }
     py_fail("MemoryError", "out of memory", file, line);
+}
+void *py_alloc_pixels(i64 n, const char *file, int line) {
+    u8 *p = py_alloc(n, file, line);
+    ((Block *)(p - GRAIN))->next = PIXELS;
+    return p;
 }

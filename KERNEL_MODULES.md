@@ -101,22 +101,37 @@ Colors: `black`, `blue`, `green`, `cyan`, `red`, `magenta`, `brown`, `lightgray`
 `lightgreen`, `lightcyan`, `lightred`, `pink`, `yellow`, `white`.
 
 ## kernel.gui
-Pixel graphics. Colors are numbers such as `0xFF0000`. Drawing appears when you call `show()`.
+Pixel graphics, on every architecture. Colors are numbers such as `0xFF0000`. Drawing appears when
+you call `show()`. There are no ready-made buttons or windows: the program draws its own.
 
-`start(width=800, height=600)`, `stop()`, `show()`, `clear(color=0)`, `pixel(x, y, color)`,
+`start(width=0, height=0)`, `stop()`, `show()`, `clear(color=0)`, `pixel(x, y, color)`,
 `rect(x, y, width, height, color)`, `line(x0, y0, x1, y1, color)`, `circle(x, y, radius, color)`,
 `text(x, y, text, color=0xFFFFFF, scale=1)`, `width()`, `height()`, `fps(limit)`
 
 - `frame(x, y, width, height, color)` and `ring(x, y, radius, color)`: outlines.
 - `triangle(x0, y0, x1, y1, x2, y2, color)`: filled.
 - `sprite(x, y, rows, color=0xFFFFFF, scale=1)`: draws a list of strings; spaces and dots are see-through.
-- `image(x, y, path)`: a 24 or 32 bit uncompressed BMP file from the OS folder.
-- `rgb(r, g, b)`, `get(x, y)`, `text_width(text, scale=1)`.
+- `image(x, y, path)`: a PNG or BMP file from the OS folder. PNG: 8 bits a channel, not interlaced;
+  see-through parts stay see-through. BMP: 24 or 32 bit, uncompressed. At most 4096 by 4096.
+- `font(path)`: draws text with your own font; `font("")` goes back to the built-in one.
+- `rgb(r, g, b)`, `get(x, y)`, `text_width(text, scale=1)`, `text_height(scale=1)`.
+
+`start()` with no size takes the whole screen: what the firmware set up, otherwise 1280x800. The
+largest size is 1920x1200. The two screen buffers come from the program's memory, about 8 MB of its
+48 MB at 1280x800.
+
+A **font** is a PNG or BMP picture of the characters 32 to 126 (space to `~`) in order, 16 to a row,
+6 rows. All cells are the same size, at most 32 by 64 pixels. The top left pixel is the paper color;
+the further a pixel is from it, the more ink, so smooth edges work. Keep each character inside its cell.
+
+`print()` and `input()` work while graphics are on: white on black lines from the top left, over your
+drawing, starting again at the top after `clear()`.
 
 `show()` waits so that at most 60 frames a second are drawn (`fps(30)` to change, `fps(0)` for no limit)
 and writes only what changed. The CPU sleeps while waiting.
 
-`print()` is not visible while graphics are on; use `gui.text()`.
+On ARM and RISC-V the picture is QEMU's `ramfb`, with a USB keyboard and mouse. The build prints the
+command with the devices in it.
 
 ## kernel.keyboard
 `key()` waits for a key; `poll()` returns `""` if none is waiting.
@@ -152,9 +167,11 @@ Positions are text cells, or pixels while `kernel.gui` is on.
   only the sum.
 - `sound`: PC speaker, and AC'97 for WAV files (16-bit).
 - `http`: e1000 network card with QEMU/VirtualBox NAT addresses; no `https`.
-- `gui`: the VirtualBox and QEMU display adapters. `mouse`: PS/2 or USB.
-- `gui`, `mouse`, `sound` and `http` are x86 only.
-- `aarch64`, `arm`, `riscv64` and `riscv32`: QEMU `virt` machine only, with a serial console.
+- `gui`: the firmware's screen or the VirtualBox and QEMU display adapters on x86, `ramfb` elsewhere.
+  `mouse`: PS/2 (x86) or USB.
+- `sound` and `http` are x86 only.
+- `aarch64`, `arm`, `riscv64` and `riscv32`: QEMU `virt` machine only, with a serial console (and a
+  `ramfb` window for `gui`).
 
 ## kernel.usb
 

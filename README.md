@@ -46,7 +46,7 @@ See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 - `map()`, `filter()`, `zip()`, `enumerate()` and generator expressions are lazy when assigned to a name or returned; written straight into another call they are built as lists. `dict.items()` is a list, not a view.
 - A `lambda` made inside a comprehension keeps that round's value.
 - UEFI boot needs about 192 MB of RAM.
-- `kernel.gui`, `sound`, `http` and `mouse` are x86 only.
+- `kernel.sound` and `http` are x86 only. `kernel.gui` on ARM and RISC-V needs QEMU's `ramfb` display.
 - USB drivers have been tested in QEMU and VirtualBox, not on real hardware.
 
 ## License

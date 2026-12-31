@@ -11,6 +11,7 @@ static void emit(const char *s) { while (*s) serial_put(*s++); }
 static void number(int n) { if (n >= 10) number(n / 10); serial_put('0' + n % 10); }
 void hw_putc(char c) {
     serial_put(c);
+    if (py_draw_char) py_draw_char(c);
     if (c == '\n') column = 0, at_row += at_row < 24;
     else if (c == '\b') column -= column > 0;
     else column++;

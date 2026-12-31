@@ -190,6 +190,7 @@ u64 hw_us(void) { return (rdtsc() - tsc_start) / tsc_per_us; }
 
 /* Keeps the blinking cursor where the next character will appear. */
 static void move_cursor(void) {
+    if (py_draw_char) return; /* graphics have the screen */
     if (framebuffer.base) {
         paint(cursor_on || typing ? row * 80 + col : -1);
         return;
@@ -226,6 +227,7 @@ static void scroll(void) {
 
 void hw_putc(char c) {
     serial_put((u8)c);
+    if (py_draw_char) { py_draw_char(c); return; }
     if (c == '\n') { col = 0; row++; }
     else if (c == '\r') col = 0;
     else if (c == '\t') {

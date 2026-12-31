@@ -101,6 +101,7 @@ static Node *existing(const Str *path, const char *file, int line) {
 }
 
 static void save(const Str *path, const Str *data, const char *file, int line) {
+    py_file_changes++;
     const Str *full = absolute(path, file, line);
     Node *n = find(full);
     if (full->len == 1 || (n && n->folder)) py_fail("IsADirectoryError", full->data, file, line);
@@ -170,6 +171,7 @@ void k_fs_mkfile(const Str *dir, const Str *name, const char *file, int line) { 
 void k_fs_mkdir(const Str *dir, const Str *name, const char *file, int line) { add(fresh(dir, name, file, line), &empty, 1, file, line); }
 
 void k_fs_rmfile(const Str *path, const char *file, int line) {
+    py_file_changes++;
     Node *n = existing(path, file, line);
     if (n->folder) py_fail("IsADirectoryError", n->path->data, file, line);
     n->path = 0;
@@ -183,6 +185,7 @@ static int inside(const Str *p, const Str *dir) {
     return 1;
 }
 void k_fs_rmdir(const Str *path, const char *file, int line) {
+    py_file_changes++;
     const Str *full = absolute(path, file, line);
     if (full->len == 1) py_fail("OSError", "the root folder cannot be removed", file, line);
     Node *n = existing(path, file, line);
@@ -213,6 +216,7 @@ const Str *k_fs_read(const Str *path, const char *file, int line) {
     return n->data;
 }
 void k_fs_cd(const Str *path, const char *file, int line) {
+    py_file_changes++;
     const Str *full = absolute(path, file, line);
     if (!is_folder(full)) py_fail(find(full) ? "OSError" : "FileNotFoundError", full->data, file, line);
     cwd = full;

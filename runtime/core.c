@@ -41,6 +41,8 @@ void py_wait(void) {
     else hw_idle();
 }
 void (*py_before_crash)(void);
+void (*py_draw_char)(char);
+u32 py_file_changes;
 ExcState py_state;
 
 _Noreturn void py_halt(void) { hw_halt(); }

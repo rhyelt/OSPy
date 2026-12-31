@@ -28,7 +28,6 @@ static inline u32 pci_read(u32 a, u8 off) { outl(0xCF8, a | off); return inl(0xC
 /* The picture screen of a UEFI boot; base is 0 where there is a VGA text screen instead. */
 typedef struct { u8 *base; u32 width, height, pitch; int bpp; } Framebuffer;
 extern Framebuffer framebuffer;
-extern const u8 py_font[95][16];
 void text_repaint(void);
 /* Where the machine's ACPI tables start, as GRUB reports it; 0 if unknown. */
 extern u32 acpi_rsdt;

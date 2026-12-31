@@ -509,6 +509,7 @@ static int has_free(u64 need, const char *file, int line) {
    beside the old, then the folder entry is switched over in one sector, and only
    then is the old space given back. */
 static void save(const Str *path, const Str *s, const char *file, int line) {
+    py_file_changes++;
     Place p;
     walk(path, &p, file, line);
     u32 lba, off;
@@ -667,6 +668,7 @@ void k_fs_mkdir(const Str *dir, const Str *name, const char *file, int line) {
 }
 
 void k_fs_rmfile(const Str *path, const char *file, int line) {
+    py_file_changes++;
     Place p;
     walk(path, &p, file, line);
     if (!p.found) py_fail("FileNotFoundError", p.full->data, file, line);
@@ -678,6 +680,7 @@ void k_fs_rmfile(const Str *path, const char *file, int line) {
 }
 
 void k_fs_rmdir(const Str *path, const char *file, int line) {
+    py_file_changes++;
     Place p;
     walk(path, &p, file, line);
     if (!p.found) py_fail("FileNotFoundError", p.full->data, file, line);
@@ -718,6 +721,7 @@ const Str *k_fs_read(const Str *path, const char *file, int line) {
 }
 
 void k_fs_cd(const Str *path, const char *file, int line) {
+    py_file_changes++;
     Place p;
     walk(path, &p, file, line);
     if (!p.found) py_fail("FileNotFoundError", p.full->data, file, line);
