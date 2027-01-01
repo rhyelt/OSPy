@@ -1,4 +1,4 @@
-/* Hard disks (IDE, SATA through AHCI, and USB drives), their partition tables, and ejecting the CD. */
+/* Hard disks (IDE, SATA through AHCI, NVMe, and USB drives), their partition tables, and ejecting the CD. */
 #include "disk.h"
 #include "usb.h"
 #if defined(__x86_64__) || defined(__i386__)
@@ -7,8 +7,9 @@
 #endif
 
 #define MAX_DISKS 4
+enum { IDE = -1, NVME = -2 };
 typedef struct {
-    int port;       /* AHCI port, or -1 for the IDE disk */
+    int port;       /* AHCI port, or one of the two below */
     int usb;        /* 1 + which USB drive, or 0 */
     u64 sectors;
 } Disk;
@@ -96,7 +97,7 @@ static void ide_find(void) {
     insw(0x1F0, identity, 256);
     u64 sectors = identity[60] | (u32)identity[61] << 16;
     if (identity[83] & 0x400) sectors = identity[100] | (u32)identity[101] << 16 | (u64)identity[102] << 32;
-    disks[disk_total++] = (Disk){-1, 0, sectors};
+    disks[disk_total++] = (Disk){IDE, 0, sectors};
     for (u32 a = 0x80000000; a < 0x80000000 + (32 << 11); a += 0x100) {
         if (pci_read(a, 8) >> 16 != 0x0101) continue; /* class: IDE */
         u32 bar = pci_read(a, 0x20);
@@ -206,6 +207,8 @@ int disk_count(void) {
 #ifdef PC
         ide_find();
         ahci_find();
+        u64 sectors = disk_total < MAX_DISKS ? nvme_find() : 0;
+        if (sectors) disks[disk_total++] = (Disk){NVME, 0, sectors};
 #endif
         inside = disk_total;
     }
@@ -215,7 +218,7 @@ int disk_count(void) {
     if (generation != usb_generation) {
         generation = usb_generation;
         disk_total = inside;
-        for (int n = 0; n < drives && disk_total < MAX_DISKS; n++) disks[disk_total++] = (Disk){-1, usb_id(n), usb_sectors(n)};
+        for (int n = 0; n < drives && disk_total < MAX_DISKS; n++) disks[disk_total++] = (Disk){IDE, usb_id(n), usb_sectors(n)};
     }
     return disk_total;
 }
@@ -229,7 +232,8 @@ static int disk_part(int d, u64 lba, u32 count, u8 *data, int writing) {
     int ok = 0;
     if (disks[d].usb) ok = usb_transfer(disks[d].usb, lba, count, bounce, writing);
 #ifdef PC
-    else ok = port < 0 ? ide_io(lba, count, writing) : ahci_command(port, writing ? 0x35 : 0x25, lba, count, bytes, writing, 0);
+    else if (port == NVME) ok = nvme_io(lba, count, bounce, writing);
+    else ok = port == IDE ? ide_io(lba, count, writing) : ahci_command(port, writing ? 0x35 : 0x25, lba, count, bytes, writing, 0);
 #endif
     if (ok && !writing) memcpy(data, bounce, bytes);
     return ok;
@@ -248,6 +252,7 @@ void disk_flush(int d) {
     if (d >= disk_count()) return;
     if (disks[d].usb) usb_flush(disks[d].usb);
 #ifdef PC
+    else if (disks[d].port == NVME) nvme_flush();
     else if (disks[d].port >= 0) ahci_command(disks[d].port, 0xEA, 0, 0, 0, 0, 0);
     else { outb(0x1F6, 0xE0); outb(0x1F7, 0xE7); wait_ide(0x1F0, 0); }
 #endif

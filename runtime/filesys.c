@@ -728,7 +728,7 @@ void k_fs_cd(const Str *path, const char *file, int line) {
     if (!p.is_dir) py_fail("OSError", "not a folder", file, line);
     for (i64 i = 0; i <= p.full->len; i++) cwd[i] = p.full->data[i];
 }
-const Str *k_fs_cwd(const char *file, int line) { (void)file; (void)line; return py_cstr(cwd); }
+const Str *k_fs_cwd(const char *file, int line) { return py_cstr(cwd); }
 _Bool k_fs_exists(const Str *path, const char *file, int line) { Place p; walk(path, &p, file, line); return p.found; }
 _Bool k_fs_isdir(const Str *path, const char *file, int line) { Place p; walk(path, &p, file, line); return p.found && p.is_dir; }
 

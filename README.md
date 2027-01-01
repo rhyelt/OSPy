@@ -8,9 +8,11 @@ cd OSPy
 ./build.sh                             # once: checks tools and installs ospy
 ospy build ./examples/myos/            # 64-bit
 ospy build ./examples/myos/ --32bit    # 32-bit x86
+ospy run ./examples/myos/              # build, then start it in QEMU
 ```
 
-The ISO goes to `<folder>-build/` next to the project; the build prints the QEMU command to run it.
+The ISO goes to `<folder>-build/` next to the project; the build prints the QEMU command to run it, which is
+the command `ospy run` uses.
 
 ## The OS folder
 - The folder is the OS's filesystem. Every `.py` is compiled to a `.bin` beside it; other files are included as they are.
@@ -49,7 +51,7 @@ See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 - A class variable is changed through the class that defines it, not through a subclass that only inherits it.
 - UEFI boot needs about 192 MB of RAM.
 - `kernel.sound` and `http` are x86 only. `kernel.gui` on ARM and RISC-V needs QEMU's `ramfb` display.
-- USB drivers have been tested in QEMU and VirtualBox, not on real hardware.
+- USB drivers have been tested in QEMU and VirtualBox, and the NVMe driver in QEMU, not on real hardware.
 
 ## License
 MIT, see [LICENSE](LICENSE).

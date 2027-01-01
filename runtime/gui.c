@@ -121,21 +121,20 @@ static u32 blend(u32 under, u32 over, u32 a) {
     u32 g = ((over & 0x00FF00) * a + (under & 0x00FF00) * (255 - a)) >> 8;
     return (rb & 0xFF00FF) | (g & 0x00FF00);
 }
-static void fill(i64 x, i64 y, i64 w, i64 h, u32 c);
 static void glyph(i64 x, i64 y, u8 c, u32 color, int k) {
     if (c < 32 || c > 126) return;
     const u8 *ink = glyphs + (c - 32) * glyph_w * glyph_h;
     for (int r = 0; r < glyph_h; r++)
         for (int i = 0; i < glyph_w; i++) {
-            u8 a = *ink++;
+            u32 a = *ink++;
             if (!a) continue;
-            if (a == 255) fill(x + i * k, y + r * k, k, k, color);
-            else
-                for (i64 v = y + r * k; v < y + r * k + k; v++)
-                    for (i64 u = x + i * k; u < x + i * k + k; u++)
-                        if (u >= 0 && v >= 0 && u < width && v < height) back[v * width + u] = blend(back[v * width + u], color, a);
+            i64 left = x + i * k, top = y + r * k;
+            for (i64 v = top < 0 ? 0 : top; v < top + k && v < height; v++)
+                for (i64 u = left < 0 ? 0 : left; u < left + k && u < width; u++)
+                    back[v * width + u] = blend(back[v * width + u], color, a);
         }
 }
+static void fill(i64 x, i64 y, i64 w, i64 h, u32 c);
 /* print() and input() while graphics are on: a plain console over whatever is drawn. */
 static void print_char(char c) {
     if (c == '\n') print_x = 0, print_y += glyph_h;
@@ -295,7 +294,7 @@ void k_gui_start(i64 w, i64 h, const char *file, int line) {
     k_gui_clear(0, file, line);
     k_gui_show(file, line);
 }
-void k_gui_stop(const char *file, int line) { (void)file; (void)line; text_mode(); }
+void k_gui_stop(const char *file, int line) { text_mode(); }
 void k_gui_show(const char *file, int line) {
     need(file, line);
     /* Hold the frame rate down, sleeping rather than spinning until the next frame is due. */
@@ -335,7 +334,6 @@ i64 k_gui_get(i64 x, i64 y, const char *file, int line) {
     return x >= 0 && y >= 0 && x < width && y < height ? back[y * width + x] & 0xFFFFFF : 0;
 }
 i64 k_gui_rgb(i64 r, i64 g, i64 b, const char *file, int line) {
-    (void)file; (void)line;
     r = r < 0 ? 0 : r > 255 ? 255 : r;
     g = g < 0 ? 0 : g > 255 ? 255 : g;
     b = b < 0 ? 0 : b > 255 ? 255 : b;
@@ -393,7 +391,10 @@ void k_gui_triangle(i64 x0, i64 y0, i64 x1, i64 y1, i64 x2, i64 y2, i64 color, c
     sane(x0, y0, file, line);
     sane(x1, y1, file, line);
     sane(x2, y2, file, line);
-    for (i64 y = 0; y < height; y++) {
+    i64 top = y0 < y1 ? y0 : y1, bottom = y0 > y1 ? y0 : y1;
+    if (y2 < top) top = y2;
+    if (y2 > bottom) bottom = y2;
+    for (i64 y = top < 0 ? 0 : top; y <= bottom && y < height; y++) {
         i64 low = 1000000, high = -1000000;
         triangle_edge(x0, y0, x1, y1, y, &low, &high);
         triangle_edge(x1, y1, x2, y2, y, &low, &high);
@@ -490,12 +491,17 @@ void k_gui_image(i64 x, i64 y, const Str *path, const char *file, int line) {
     sane(x, y, file, line);
     int w, h;
     const u32 *p = picture(path, &w, &h, file, line);
-    for (int r = 0; r < h; r++)
-        for (int c = 0; c < w; c++, p++)
-            if (*p >> 24 && x + c >= 0 && y + r >= 0 && x + c < width && y + r < height) {
-                u32 *to = back + (y + r) * width + x + c;
-                *to = blend(*to, *p & 0xFFFFFF, *p >> 24);
-            }
+    /* Only the part that lands on the screen. */
+    int left = x < 0 ? (int)-x : 0, right = width - x < w ? (int)(width - x) : w;
+    /* Row pointers, so that nothing is reloaded or multiplied for each pixel. */
+    for (i64 r = y < 0 ? -y : 0; r < h && y + r < height; r++) {
+        const u32 *from = p + r * w + left, *end = p + r * w + right;
+        for (u32 *to = back + (y + r) * width + x + left; from < end; from++, to++) {
+            u32 q = *from, a = q >> 24;
+            if (a == 255) *to = q & 0xFFFFFF;
+            else if (a) *to = blend(*to, q & 0xFFFFFF, a);
+        }
+    }
 }
 /* A font is a picture of the characters 32 to 126 in 16 columns and 6 rows. The top left
    pixel is the paper; how far a pixel is from it is how much ink it has. "" is the built-in one. */

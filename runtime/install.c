@@ -159,7 +159,6 @@ static int target(void) {
 }
 
 _Bool k_os_installed(const char *file, int line) {
-    (void)file; (void)line;
     return !fs_source.memory && fs_source.start;
 }
 
@@ -320,7 +319,6 @@ void k_os_install(_Bool erase, _Bool alongside, _Bool bootloader, const char *fi
 
 /* What to add to another system's GRUB so that it offers this OS. */
 const Str *k_os_grub_entry(const char *file, int line) {
-    (void)file; (void)line;
     return py_cstr("menuentry \"ospy\" {\n"
                    "    insmod part_gpt\n"
                    "    insmod part_msdos\n"

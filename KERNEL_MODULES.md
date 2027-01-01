@@ -8,6 +8,25 @@ or `from kernel import screen`.
 
 On x86 the CPU halts while sleeping or waiting for a key.
 
+## kernel.math
+`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sqrt`, `hypot`, `exp`, `log(x, base)`, `log2`, `log10`,
+`pow`, `fmod`, `fabs`, `floor`, `ceil`, `trunc`, `degrees`, `radians`, `isnan`, `isinf`, `isfinite`, `isqrt`,
+`gcd(a, b)`, `lcm(a, b)`, `factorial`, and the numbers `pi`, `tau`, `e`, `inf`, `nan`.
+
+They work as in Python's `math`. A result can differ from a PC's in the last digit or so, and `sin`, `cos`
+and `tan` lose accuracy for angles beyond about a million.
+
+```python
+from kernel.math import sqrt, pi
+```
+
+## kernel.random
+`random()`, `randint(a, b)`, `randrange(stop)` or `randrange(start, stop, step)`, `uniform(a, b)`,
+`choice(list or str)`, `shuffle(list)`, `sample(list, k)`, `seed(n)`
+
+Seeded from the clock unless you call `seed()`. A seed gives different numbers than on a PC. Not for
+passwords or keys.
+
 ## kernel.cpu
 `arch("x86-64" | "x86" | "aarch64" | "arm" | "riscv64" | "riscv32")`, once in the whole OS. `x86`, `arm` and `riscv32` are 32-bit.
 
@@ -48,8 +67,8 @@ you cannot lose first. It has been tested in virtual machines only.
 `erase` nor `alongside` is set, if there is no room, if it is already installed, or if a
 bootloader cannot be placed safely.
 
-Disks: IDE, SATA (AHCI) and USB drives, not NVMe. The first disk found is used, internal ones
-before USB. A disk or stick holding a CD image (such as the installer itself) is never written.
+Disks: IDE, SATA (AHCI), NVMe and USB drives. The first disk found is used, in that order.
+NVMe: the first drive, with 512 byte sectors; not behind Intel RST or VMD (set the firmware to AHCI/NVMe). A disk or stick holding a CD image (such as the installer itself) is never written.
 
 ```python
 import kernel.os

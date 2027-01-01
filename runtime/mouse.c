@@ -67,7 +67,7 @@ static void poll(void) {
     usb_poll();
     if (py_idle) py_idle();
 }
-#define GETTER(name, type, value) type name(const char *file, int line) { (void)file; (void)line; poll(); return value; }
+#define GETTER(name, type, value) type name(const char *file, int line) { poll(); return value; }
 GETTER(k_mouse_x, i64, px / cx)
 GETTER(k_mouse_y, i64, py / cy)
 GETTER(k_mouse_left, _Bool, buttons & 1)

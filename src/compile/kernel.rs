@@ -17,6 +17,10 @@ impl<'a> Compiler<'a> {
         if path == "kernel.tasks.spawn" {
             return self.spawn(b, e, c);
         }
+        // These take a list of any type.
+        if matches!(path, "kernel.random.choice" | "kernel.random.shuffle" | "kernel.random.sample") {
+            return self.random_call(b, e, c, path);
+        }
         let Some(row) = path.strip_prefix("kernel.").and_then(|name| TABLE.lines().find(|l| l.split(' ').next() == Some(name))) else {
             return Err(self.err(b.m, e, "AttributeError", format!("`{path}` does not exist")));
         };
@@ -89,6 +93,57 @@ impl<'a> Compiler<'a> {
     }
 }
 
+impl<'a> Compiler<'a> {
+    fn random_call(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, path: &str) -> Result<Val> {
+        let place = self.place(b.m, e);
+        if !self.p.kernel.contains("random") {
+            return Err(self.err(b.m, e, "ImportError", format!("add `import kernel.random` to use `{path}`")));
+        }
+        let name = &path["kernel.random.".len()..];
+        let wanted = if name == "sample" { 2 } else { 1 };
+        if c.args.len() != wanted || !c.keywords.is_empty() {
+            return Err(self.err(b.m, e, "TypeError", format!("{path}() takes {wanted} argument(s)")));
+        }
+        let seq = self.expr(b, &c.args[0])?;
+        let kind = self.kind(b, e, seq.ty)?;
+        match (name, kind) {
+            (_, K::Var) => Ok(self.later(b, e)),
+            ("choice", K::Str) => Ok(self.value(b, STR, format!("k_random_letter({}, {place})", seq.c))),
+            ("choice", K::List(item)) => {
+                let slot = self.unslot(&format!("k_random_choice({}, {place})", seq.c), item);
+                Ok(self.value(b, item, slot))
+            }
+            ("shuffle", K::List(_)) => {
+                b.line(format!("k_random_shuffle({}, {place});", seq.c));
+                Ok(val("0", NONE))
+            }
+            ("sample", K::List(_)) => {
+                let k = self.expr(b, &c.args[1])?;
+                let k = self.coerce(b, &c.args[1], k, INT)?;
+                Ok(self.value(b, seq.ty, format!("k_random_sample({}, {}, {place})", seq.c, k.c)))
+            }
+            _ => Err(self.err(b.m, e, "TypeError", format!("{path}() needs a list, not {}", self.t.name(seq.ty)))),
+        }
+    }
+
+    /// `kernel.math.pi` and the other constants.
+    pub(super) fn constant(&mut self, b: &mut Body, e: &Expr, path: &str) -> Option<Result<Val>> {
+        let text = match path.strip_prefix("kernel.math.")? {
+            "pi" => "3.14159265358979311600e+00",
+            "tau" => "6.28318530717958623200e+00",
+            "e" => "2.71828182845904509080e+00",
+            "inf" => "__builtin_inf()",
+            "nan" => "__builtin_nan(\"\")",
+            _ => return None,
+        };
+        Some(if self.p.kernel.contains("math") {
+            Ok(self.value(b, FLOAT, text.to_string()))
+        } else {
+            Err(self.err(b.m, e, "ImportError", format!("add `import kernel.math` to use `{path}`")))
+        })
+    }
+}
+
 /// The `kernel` functions: name, `parameter:type[=left out]`, then `>result`.
 /// Types: i int, f float, s str, b bool, L list of str.
 const TABLE: &str = "\
@@ -109,6 +164,39 @@ http.post url:s body:s >s
 tasks.run
 tasks.pause
 tasks.exec path:s
+math.sin x:f >f
+math.cos x:f >f
+math.tan x:f >f
+math.asin x:f >f
+math.acos x:f >f
+math.atan x:f >f
+math.sqrt x:f >f
+math.exp x:f >f
+math.log2 x:f >f
+math.log10 x:f >f
+math.fabs x:f >f
+math.degrees x:f >f
+math.radians x:f >f
+math.atan2 y:f x:f >f
+math.hypot x:f y:f >f
+math.pow x:f y:f >f
+math.fmod x:f y:f >f
+math.log x:f base:f=__builtin_nan(\"\") >f
+math.isnan x:f >b
+math.isinf x:f >b
+math.isfinite x:f >b
+math.floor x:f >i
+math.ceil x:f >i
+math.trunc x:f >i
+math.isqrt n:i >i
+math.factorial n:i >i
+math.gcd a:i b:i >i
+math.lcm a:i b:i >i
+random.random >f
+random.uniform a:f b:f >f
+random.randint a:i b:i >i
+random.randrange start:i stop:i=(-9223372036854775807LL-1) step:i=1 >i
+random.seed n:i
 filesys.mkdir dir:s=. name:s
 filesys.mkfile dir:s=. name:s
 filesys.rmdir path:s

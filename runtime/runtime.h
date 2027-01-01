@@ -125,6 +125,8 @@ double py_fdiv(double a, double b, const char *file, int line);
 double py_ffloordiv(double a, double b, const char *file, int line);
 double py_fmod(double a, double b, const char *file, int line);
 double py_fpow(double a, double b, const char *file, int line);
+double py_log(double x, int base); /* base 0 (natural), 2 or 10 */
+double py_exp(double x);
 static inline u64 py_f2s(double d) { union { double d; u64 u; } x = {.d = d}; return x.u; }
 static inline double py_s2f(u64 u) { union { double d; u64 u; } x = {.u = u}; return x.d; }
 
@@ -253,6 +255,43 @@ const Str *k_http_post(const Str *url, const Str *body, const char *file, int li
 void k_tasks_spawn(void (*fn)(void *), void *arg, const char *file, int line);
 void k_tasks_run(const char *file, int line);
 void k_tasks_pause(const char *file, int line);
+double k_math_sin(double x, const char *file, int line);
+double k_math_cos(double x, const char *file, int line);
+double k_math_tan(double x, const char *file, int line);
+double k_math_atan(double x, const char *file, int line);
+double k_math_asin(double x, const char *file, int line);
+double k_math_acos(double x, const char *file, int line);
+double k_math_sqrt(double x, const char *file, int line);
+double k_math_exp(double x, const char *file, int line);
+double k_math_log2(double x, const char *file, int line);
+double k_math_log10(double x, const char *file, int line);
+double k_math_fabs(double x, const char *file, int line);
+double k_math_degrees(double x, const char *file, int line);
+double k_math_radians(double x, const char *file, int line);
+double k_math_atan2(double a, double b, const char *file, int line);
+double k_math_hypot(double a, double b, const char *file, int line);
+double k_math_pow(double a, double b, const char *file, int line);
+double k_math_fmod(double a, double b, const char *file, int line);
+double k_math_log(double x, double base, const char *file, int line);
+_Bool k_math_isnan(double x, const char *file, int line);
+_Bool k_math_isinf(double x, const char *file, int line);
+_Bool k_math_isfinite(double x, const char *file, int line);
+i64 k_math_trunc(double x, const char *file, int line);
+i64 k_math_floor(double x, const char *file, int line);
+i64 k_math_ceil(double x, const char *file, int line);
+i64 k_math_isqrt(i64 n, const char *file, int line);
+i64 k_math_factorial(i64 n, const char *file, int line);
+i64 k_math_gcd(i64 a, i64 b, const char *file, int line);
+i64 k_math_lcm(i64 a, i64 b, const char *file, int line);
+void k_random_seed(i64 n, const char *file, int line);
+double k_random_random(const char *file, int line);
+double k_random_uniform(double a, double b, const char *file, int line);
+i64 k_random_randint(i64 a, i64 b, const char *file, int line);
+i64 k_random_randrange(i64 start, i64 stop, i64 step, const char *file, int line);
+u64 k_random_choice(const List *l, const char *file, int line);
+const Str *k_random_letter(const Str *s, const char *file, int line);
+void k_random_shuffle(List *l, const char *file, int line);
+List *k_random_sample(const List *l, i64 k, const char *file, int line);
 void py_run(const Str *path, const char *file, int line); /* load and run a .bin */
 
 /* ----- what compiled code does constantly, kept inline ----- */

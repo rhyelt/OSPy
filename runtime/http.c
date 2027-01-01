@@ -19,6 +19,8 @@ static u8 mac[6], gw_mac[6];
 static int have_gw;
 
 static void wait_step(void) { py_wait(); }
+/* Keeps the compiler from moving packet bytes across the words that hand a buffer over. */
+static void barrier(void) { __asm__ volatile("" : : : "memory"); }
 static void put16(u8 *p, u32 v) { p[0] = v >> 8; p[1] = v; }
 static void put32(u8 *p, u32 v) { put16(p, v >> 16); put16(p + 2, v); }
 static u32 get16(const u8 *p) { return p[0] << 8 | p[1]; }
@@ -59,6 +61,7 @@ static void send(u32 len) {
     tx[txat].cmd = 0x0B; /* end of packet, checksum, report */
     tx[txat].status = 0;
     txat = (txat + 1) % RING;
+    barrier();
     regs[0x3818 / 4] = txat;
 }
 
@@ -86,8 +89,10 @@ static u32 pseudo(u32 dst, u8 proto, u32 len) {
 static const u8 *receive(u8 proto, u32 *len) {
     static u8 copy[2048];
     if (!(rx[rxat].status & 1)) return 0;
+    barrier();
     u32 n = rx[rxat].len;
     for (u32 i = 0; i < n && i < 2048; i++) copy[i] = rxbuf[rxat][i];
+    barrier();
     rx[rxat].status = 0;
     regs[0x2818 / 4] = rxat;
     rxat = (rxat + 1) % RING;

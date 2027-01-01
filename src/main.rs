@@ -24,19 +24,29 @@ fn main() -> ExitCode {
         }
         _ => true,
     });
-    let usage = "usage: ospy build ./folder/ [--64bit | --32bit]";
+    let usage = "usage: ospy build|run ./folder/ [--64bit | --32bit]";
     let [command, folder] = args.as_slice() else {
         eprintln!("{usage}");
         return ExitCode::from(2);
     };
-    if command != "build" || bits.len() > 1 || folder.starts_with('-') {
+    if !matches!(command.as_str(), "build" | "run") || bits.len() > 1 || folder.starts_with('-') {
         eprintln!("{usage}");
         return ExitCode::from(2);
     }
     match build::build(Path::new(folder), bits.first().copied()) {
-        Ok(report) => {
+        Ok((report, qemu)) => {
             println!("{report}");
-            ExitCode::SUCCESS
+            if command == "build" {
+                return ExitCode::SUCCESS;
+            }
+            match std::process::Command::new(&qemu[0]).args(&qemu[1..]).status() {
+                Ok(status) if status.success() => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::FAILURE,
+                Err(e) => {
+                    eprintln!("ospy: BuildError: cannot run {}: {e}", qemu[0]);
+                    ExitCode::FAILURE
+                }
+            }
         }
         Err(e) => {
             eprintln!("{}", e.render());

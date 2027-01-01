@@ -17,7 +17,7 @@ macro_rules! runtime {
 const RUNTIME: &[(&str, &str)] = runtime![
     "runtime.h", "x86_io.h", "usb.h", "disk.h",
     "runtime.h", "x86_io.h", "core.c", "mem.c", "data.c", "input.c", "time.c", "tasks.c", "exec.c", "gen.c",
-    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "png.c", "os.c", "disk.c", "install.c", "usb.c", "usbinfo.c", "xhci.c", "oldusb.c", "pci.c", "keys.c",
+    "filesys.c", "ramfs.c", "sound.c", "http.c", "screen.c", "keyboard.c", "mouse.c", "gui.c", "png.c", "os.c", "disk.c", "install.c", "usb.c", "usbinfo.c", "xhci.c", "oldusb.c", "pci.c", "keys.c", "nvme.c", "math.c", "random.c",
     "x86.c", "x86_boot.S", "x86_32_boot.S", "int64.c", "serial.c", "arm.c", "arm_boot.S", "riscv.c", "riscv_boot.S", "arm32_boot.S", "riscv32_boot.S"
 ];
 
@@ -91,6 +91,18 @@ fn stamp(tool: &str, h: &mut impl Hasher) {
     meta.map(|m| (m.len(), m.modified().ok())).hash(h);
 }
 
+/// Kernel modules are built small, except PNG decoding, which is all computing. Programs
+/// and the core keep the level in CFLAGS. Drivers must not get vector instructions of the
+/// compiler's choosing: a virtual machine cannot run one that touches a device's registers.
+fn level(file: &str) -> &'static [&'static str] {
+    match file {
+        "png.c" => &["-O2"],
+        "gui.c" | "disk.c" | "filesys.c" | "ramfs.c" | "install.c" | "nvme.c" | "usb.c" | "usbinfo.c" | "xhci.c" | "oldusb.c" | "pci.c" | "keys.c" | "input.c"
+        | "time.c" | "tasks.c" | "sound.c" | "http.c" | "screen.c" | "keyboard.c" | "mouse.c" | "os.c" | "math.c" | "random.c" => &["-Os", "-mno-implicit-float"],
+        _ => &["-O1"],
+    }
+}
+
 /// Compiles one C or assembly file, reusing the result when nothing it reads has changed.
 fn object(work: &Path, cache: Option<&Path>, target: &[&str], file: &str) -> Result<()> {
     let object = format!("{}.o", file.rsplit_once('.').unwrap().0);
@@ -98,7 +110,7 @@ fn object(work: &Path, cache: Option<&Path>, target: &[&str], file: &str) -> Res
         Some(cache) => {
             let text = fs::read(work.join(file)).map_err(io(&work.join(file)))?;
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (file, &text, target, CFLAGS, RUNTIME[0].1, RUNTIME[1].1, RUNTIME[2].1, RUNTIME[3].1).hash(&mut h);
+            (file, &text, target, CFLAGS, level(file), RUNTIME[0].1, RUNTIME[1].1, RUNTIME[2].1, RUNTIME[3].1).hash(&mut h);
             // The program's own files also read the header made for it.
             if text.windows(7).any(|w| w == b"\"gen.h\"") {
                 fs::read(work.join("gen.h")).map_err(io(&work.join("gen.h")))?.hash(&mut h);
@@ -113,7 +125,7 @@ fn object(work: &Path, cache: Option<&Path>, target: &[&str], file: &str) -> Res
             return Ok(());
         }
     }
-    run(Command::new("clang").current_dir(work).args(target).args(CFLAGS).args([file, "-o", &object]))?;
+    run(Command::new("clang").current_dir(work).args(target).args(CFLAGS).args(level(file)).args([file, "-o", &object]))?;
     if let Some(kept) = kept {
         // Through a temporary name, so another build never sees half a file.
         let tmp = kept.with_extension(format!("{}", std::process::id()));
@@ -135,7 +147,8 @@ fn prune(cache: &Path) {
     }
 }
 
-pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
+/// The report to print, and the command that starts the OS in QEMU.
+pub fn build(folder: &Path, bits: Option<u32>) -> Result<(String, Vec<String>)> {
     let root = folder
         .canonicalize()
         .map_err(|e| Box::new(Error::plain(&folder.display().to_string(), "FileNotFoundError", e.to_string())))?;
@@ -189,6 +202,7 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     if on_disk {
         units.push("disk.c");
         if x86 {
+            units.push("nvme.c");
             units.push("install.c");
         }
     }
@@ -202,7 +216,7 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     if c.uses.contains("input") {
         units.push("input.c");
     }
-    for (module, unit) in [("time", "time.c"), ("tasks", "tasks.c"), ("sound", "sound.c"), ("http", "http.c"), ("screen", "screen.c"), ("keyboard", "keyboard.c"), ("mouse", "mouse.c"), ("gui", "gui.c"), ("os", "os.c")] {
+    for (module, unit) in [("time", "time.c"), ("tasks", "tasks.c"), ("sound", "sound.c"), ("http", "http.c"), ("screen", "screen.c"), ("keyboard", "keyboard.c"), ("mouse", "mouse.c"), ("gui", "gui.c"), ("os", "os.c"), ("math", "math.c"), ("random", "random.c")] {
         if has(module) {
             units.push(unit);
         }
@@ -328,27 +342,29 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
 
     if !x86 {
         let elf = kernel.display();
-        let machine = match arch.as_str() {
-            "aarch64" => "aarch64 -M virt -cpu cortex-a57",
-            "arm" => "arm -M virt -cpu cortex-a15",
-            "riscv32" => "riscv32 -M virt -bios none",
-            _ => "riscv64 -M virt -bios none",
+        let machine: &[&str] = match arch.as_str() {
+            "aarch64" => &["aarch64", "-M", "virt", "-cpu", "cortex-a57"],
+            "arm" => &["arm", "-M", "virt", "-cpu", "cortex-a15"],
+            "riscv32" => &["riscv32", "-M", "virt", "-bios", "none"],
+            _ => &["riscv64", "-M", "virt", "-bios", "none"],
         };
+        let mut qemu = vec![format!("qemu-system-{}", machine[0])];
+        add(&mut qemu, &machine[1..]);
         // A window for graphics, with a USB keyboard and mouse in it; otherwise the terminal is enough.
-        let screen = if has("gui") { "-serial stdio -device ramfb" } else { "-nographic" };
-        let mut qemu = format!("qemu-system-{machine} {screen} -kernel {elf}");
+        add(&mut qemu, if has("gui") { &["-serial", "stdio", "-device", "ramfb"] } else { &["-nographic"] });
+        add(&mut qemu, &["-kernel", &elf.to_string()]);
         let disk_here = out.join("disk.img").is_file() && on_disk;
         if has("gui") || disk_here {
-            qemu.push_str(" -device qemu-xhci,id=x");
+            add(&mut qemu, &["-device", "qemu-xhci,id=x"]);
         }
         if has("gui") {
-            qemu.push_str(" -device usb-kbd -device usb-mouse");
+            add(&mut qemu, &["-device", "usb-kbd", "-device", "usb-mouse"]);
         }
         if disk_here {
             // These machines have no disk of their own: the files are on a USB drive.
-            qemu.push_str(&format!(" -drive file={},format=raw,if=none,id=d -device usb-storage,drive=d", out.join("disk.img").display()));
+            add(&mut qemu, &["-drive", &format!("file={},format=raw,if=none,id=d", option(&disk)), "-device", "usb-storage,drive=d"]);
         }
-        return Ok(format!("Built {elf} ({arch})\n{summary}\nRun:  {qemu}"));
+        return Ok((format!("Built {elf} ({arch})\n{summary}\nRun:  {}", shown(&qemu)), qemu));
     }
 
     let iso = out.join(format!("{name}.iso"));
@@ -360,22 +376,39 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<String> {
     }
 
     let mut report = format!("Built {} ({arch})\n{summary}", iso.display());
-    let mut qemu = format!("qemu-system-x86_64 -cdrom {}", iso.display());
+    let mut qemu = Vec::new();
+    add(&mut qemu, &["qemu-system-x86_64", "-cdrom", &iso.to_string_lossy()]);
     if on_disk {
         report.push_str(&format!("\nDisk: {}", disk.display()));
-        qemu.push_str(&format!(" -drive file={},format=raw,if=ide,index=0 -boot {}", disk.display(), if installable { "order=dc" } else { "d" }));
+        add(&mut qemu, &["-drive", &format!("file={},format=raw,if=ide,index=0", option(&disk)), "-boot", if installable { "order=dc" } else { "d" }]);
     }
     if installable {
         report.push_str("\nAfter kernel.os.install(), it ejects the CD and the next start is from the disk.");
     }
     if has("sound") {
-        qemu.push_str(" -audiodev pa,id=snd -device AC97,audiodev=snd -machine pcspk-audiodev=snd");
+        add(&mut qemu, &["-audiodev", "pa,id=snd", "-device", "AC97,audiodev=snd", "-machine", "pcspk-audiodev=snd"]);
     }
     if has("http") {
-        qemu.push_str(" -nic user,model=e1000");
+        add(&mut qemu, &["-nic", "user,model=e1000"]);
     }
-    report.push_str(&format!("\nRun:  {qemu}"));
-    Ok(report)
+    report.push_str(&format!("\nRun:  {}", shown(&qemu)));
+    Ok((report, qemu))
+}
+
+fn add(command: &mut Vec<String>, words: &[&str]) {
+    command.extend(words.iter().map(|w| w.to_string()));
+}
+
+/// A path inside a QEMU option list, where a comma is written twice.
+fn option(path: &Path) -> String {
+    path.display().to_string().replace(',', ",,")
+}
+
+/// The command as it can be pasted into a shell.
+fn shown(command: &[String]) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./,=:+".contains(c);
+    let words = command.iter().map(|w| if w.chars().all(plain) { w.clone() } else { format!("'{}'", w.replace('\'', "'\\''")) });
+    words.collect::<Vec<_>>().join(" ")
 }
 
 fn grub(name: &str, other: &str) -> Command {

@@ -17,6 +17,10 @@ void disk_flush(int d);
 int disk_partitions(int d, Part *out, int max);
 u32 crc32(const void *data, u32 n);
 void cd_eject(void);
+/* nvme.c (PC only) */
+u64 nvme_find(void);
+int nvme_io(u64 lba, u32 count, u8 *data, int writing);
+void nvme_flush(void);
 
 typedef struct {
     u8 *memory;          /* a disk image held in memory, or 0 for a real disk */

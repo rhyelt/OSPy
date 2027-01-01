@@ -65,7 +65,7 @@ void k_tasks_spawn(void (*fn)(void *), void *arg, const char *file, int line) {
     }
     py_fail("RuntimeError", "too many tasks (the limit is 16)", file, line);
 }
-void k_tasks_pause(const char *file, int line) { (void)file; (void)line; switch_next(); }
+void k_tasks_pause(const char *file, int line) { switch_next(); }
 void k_tasks_run(const char *file, int line) {
     if (current) py_fail("RuntimeError", "tasks.run() may only be called by the main program", file, line);
     for (;;) {

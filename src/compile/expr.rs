@@ -68,6 +68,9 @@ impl<'a> Compiler<'a> {
                 match self.names[m].get(&name).cloned() {
                     Some(Sym::Global(t, n)) => self.load_global(b, e, t, &n),
                     Some(Sym::Func(f)) => Ok(self.function_value(b, &f)),
+                    Some(Sym::Module(path)) if path.starts_with("kernel.math.") => {
+                        self.constant(b, e, &path).unwrap_or_else(|| Err(self.err(m, e, "TypeError", format!("`{name}` can only be called"))))
+                    }
                     Some(_) => Err(self.err(m, e, "TypeError", format!("`{name}` is a class or module, not a value"))),
                     None if matches!(name.as_str(), "len" | "str" | "int" | "float" | "abs" | "bool" | "ord" | "chr")
                         && !self.globals.contains_key(&(m, name.clone())) => self.builtin_value(b, e, &name),
@@ -84,6 +87,9 @@ impl<'a> Compiler<'a> {
             Expr::Attribute(a) => {
                 if let Some((slot, ty, _)) = self.class_attr(b, a) {
                     return Ok(self.value(b, ty, slot));
+                }
+                if let Some(v) = dotted(e).and_then(|d| self.resolve_module(b, &d)).and_then(|p| self.constant(b, e, &p)) {
+                    return v;
                 }
                 let module = dotted(&a.value).and_then(|d| self.resolve_module(b, &d)).and_then(|f| self.module_index(&f));
                 if let Some(t) = module {

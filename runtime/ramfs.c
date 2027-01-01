@@ -221,7 +221,7 @@ void k_fs_cd(const Str *path, const char *file, int line) {
     if (!is_folder(full)) py_fail(find(full) ? "OSError" : "FileNotFoundError", full->data, file, line);
     cwd = full;
 }
-const Str *k_fs_cwd(const char *file, int line) { (void)file; (void)line; return cwd; }
+const Str *k_fs_cwd(const char *file, int line) { return cwd; }
 _Bool k_fs_exists(const Str *path, const char *file, int line) {
     const Str *full = absolute(path, file, line);
     return full->len == 1 || find(full) != 0;

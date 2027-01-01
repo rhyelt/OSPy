@@ -23,7 +23,7 @@ void *memset(void *d, int c, usize n) {
 }
 void *memmove(void *d, const void *s, usize n) {
     u8 *a = d; const u8 *b = s;
-    if (a < b) while (n--) *a++ = *b++;
+    if (a < b) memcpy(d, s, n);
     else { a += n; b += n; while (n--) *--a = *--b; }
     return d;
 }
@@ -564,23 +564,43 @@ static double ffloor(double v) {
 double py_ffloordiv(double a, double b, const char *file, int line) { if (b == 0) ZERO; return ffloor(a / b); }
 double py_fmod(double a, double b, const char *file, int line) { if (b == 0) ZERO; return a - ffloor(a / b) * b; }
 
-static double flog(double x) {
+/* log (base 0), log2 or log10, as fdlibm: exact for powers of the base. */
+double py_log(double x, int base) {
+    if (__builtin_isinf(x) || x != x) return x;
+    u64 u = py_f2s(x);
     int k = 0;
-    while (x > 1.5) x /= 2, k++;
-    while (x < 0.75) x *= 2, k--;
-    double y = (x - 1) / (x + 1), y2 = y * y, term = y, sum = 0;
-    for (int i = 1; i < 40; i += 2) sum += term / i, term *= y2;
-    return 2 * sum + k * 0.69314718055994530942;
+    if (u >> 52 == 0) k -= 54, u = py_f2s(x * 18014398509481984.0);
+    u32 high = (u >> 32) + (0x3ff00000 - 0x3fe6a09e); /* x = 2^k * m, with m near 1 */
+    k += (int)(high >> 20) - 0x3ff;
+    high = (high & 0x000fffff) + 0x3fe6a09e;
+    double f = py_s2f((u64)high << 32 | (u & 0xffffffff)) - 1.0;
+    double half = 0.5 * f * f, s = f / (2.0 + f), z = s * s, w = z * z, dk = k;
+    double r = w * (3.999999999940941908e-01 + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01)) +
+               z * (6.666666666666735130e-01 + w * (2.857142874366239149e-01 + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)));
+    if (!base) return s * (half + r) + dk * 1.90821492927058770002e-10 - half + f + dk * 6.93147180369123816490e-01;
+    double top = py_s2f(py_f2s(f - half) & 0xffffffff00000000ULL), rest = f - top - half + s * (half + r);
+    if (base == 2) {
+        double v = top * 1.44269504072144627571e+00, low = (rest + top) * 1.67517131648865118353e-10 + rest * 1.44269504072144627571e+00;
+        double sum = dk + v;
+        return low + ((dk - sum) + v) + sum;
+    }
+    double v = top * 4.34294481878168880939e-01, y = dk * 3.01029995663611771306e-01;
+    double low = dk * 3.69423907715893000616e-13 + (rest + top) * 2.50829467116452752298e-11 + rest * 4.34294481878168880939e-01;
+    double sum = y + v;
+    return low + ((y - sum) + v) + sum;
 }
-static double fexp(double x) {
-    if (x > 709) return __builtin_inf();
-    if (x < -745) return 0;
-    int k = (int)(x / 0.69314718055994530942);
-    double r = x - k * 0.69314718055994530942, term = 1, sum = 1;
-    for (int i = 1; i < 25; i++) term *= r / i, sum += term;
-    for (; k > 0; k--) sum *= 2;
-    for (; k < 0; k++) sum /= 2;
-    return sum;
+double py_exp(double x) {
+    if (x != x) return x;
+    if (x > 709.782712893383973) return __builtin_inf();
+    if (x < -745.13321910194110842) return 0;
+    int k = (int)(1.44269504088896338700 * x + (x < 0 ? -0.5 : 0.5));
+    double high = x - k * 6.93147180369123816490e-01, low = k * 1.90821492927058770002e-10, r = high - low, q = r * r;
+    double c = r - q * (1.66666666666666019037e-01 + q * (-2.77777777770154933936e-03 + q * (6.61375632143793436117e-05 +
+               q * (-1.65339022054652515390e-06 + q * 4.13813679705723846039e-08))));
+    double y = 1 + (r * c / (2 - c) - low + high);
+    if (k > 1000) return y * py_s2f((u64)(1023 + k - 1000) << 52) * py_s2f((u64)2023 << 52);
+    if (k < -1000) return y * py_s2f((u64)(1023 + k + 1000) << 52) * py_s2f((u64)23 << 52);
+    return y * py_s2f((u64)(1023 + k) << 52);
 }
 double py_fpow(double a, double b, const char *file, int line) {
     if (b == ffloor(b) && b > -1e6 && b < 1e6) {
@@ -591,5 +611,6 @@ double py_fpow(double a, double b, const char *file, int line) {
     }
     if (a < 0) py_fail("ValueError", "complex results are not supported", file, line);
     if (a == 0) { if (b < 0) ZERO; return 0; }
-    return fexp(b * flog(a));
+    if (b == 0.5) return __builtin_sqrt(a);
+    return py_exp(b * py_log(a, 0));
 }

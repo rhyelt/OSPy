@@ -14,7 +14,7 @@ const Str *k_time_now(const char *file, int line) {
         for (i64 x = v[i], p = end[i]; x; x /= 10) s[p--] = '0' + x % 10;
     return py_str_new(s, 19, file, line);
 }
-i64 k_time_time(const char *file, int line) { (void)file; (void)line; return hw_epoch(); }
+i64 k_time_time(const char *file, int line) { return hw_epoch(); }
 
 static void wait_us(u64 us) {
     for (u64 end = hw_us() + us; hw_us() < end;)

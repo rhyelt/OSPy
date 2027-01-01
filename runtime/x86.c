@@ -140,20 +140,26 @@ static u16 pit_count(void) {
 
 #ifdef __x86_64__
 /* The first 4 GiB are mapped at boot. A device placed above that gets its
-   gigabyte mapped here, uncached. */
-__attribute__((section(".pagetables"), aligned(4096))) static u64 high_table[512], high_pages[512];
+   gigabyte mapped here, uncached; there is room for four. */
+__attribute__((section(".pagetables"), aligned(4096))) static u64 high_table[512], high_pages[4][512];
 volatile u8 *hw_map(u64 address) {
     if (address < 0x100000000ULL) return (volatile u8 *)address;
     u64 *pml4, gigabyte = address >> 30, top = address >> 39;
-    static int used;
-    if (used || top >= 512 || (address & 0x3FFFFFFF) > 0x3FF00000) return 0;
-    used = 1;
+    static int used, table_used;
+    if (top >= 512 || (address & 0x3FFFFFFF) > 0x3FF00000) return 0;
     __asm__ volatile("mov %%cr3, %0" : "=r"(pml4));
+    if (!(pml4[top] & 1)) {
+        if (table_used) return 0;
+        table_used = 1;
+        pml4[top] = (u64)high_table | 3;
+    }
     u64 *table = (u64 *)(pml4[top] & ~0xFFFULL);
-    if (!(pml4[top] & 1)) pml4[top] = (u64)high_table | 3, table = high_table;
-    for (u64 i = 0; i < 512; i++) high_pages[i] = (gigabyte << 30 | i << 21) | 0x9B;
-    table[gigabyte & 511] = (u64)high_pages | 3;
-    __asm__ volatile("mov %%cr3, %%rax\n mov %%rax, %%cr3" : : : "rax", "memory");
+    if (!(table[gigabyte & 511] & 1)) {
+        if (used == 4) return 0;
+        for (u64 i = 0; i < 512; i++) high_pages[used][i] = (gigabyte << 30 | i << 21) | 0x9B;
+        table[gigabyte & 511] = (u64)high_pages[used++] | 3;
+        __asm__ volatile("mov %%cr3, %%rax\n mov %%rax, %%cr3" : : : "rax", "memory");
+    }
     return (volatile u8 *)address;
 }
 #else

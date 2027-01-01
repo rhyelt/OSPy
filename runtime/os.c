@@ -77,14 +77,12 @@ static void restart(void) { psci(0x84000009); }
 #endif
 
 void k_os_shutdown(const char *file, int line) {
-    (void)file; (void)line;
     power_off();
     pause_briefly();
     con_puts("\nIt is now safe to turn off the computer.\n");
     hw_halt();
 }
 void k_os_reboot(const char *file, int line) {
-    (void)file; (void)line;
     restart();
     pause_briefly();
     con_puts("\nThe computer could not restart itself.\n");
