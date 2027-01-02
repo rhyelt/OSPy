@@ -1,6 +1,7 @@
 /* kernel.gui: pixel graphics. Drawing goes to a back buffer; gui.show() puts it on the screen.
  * The screen is the firmware's or a Bochs/VirtualBox adapter on a PC, and QEMU's "ramfb" elsewhere. */
 #include "runtime.h"
+#include "usb.h" /* PCI */
 #if defined(__x86_64__) || defined(__i386__)
 #include "x86_io.h"
 #define PC 1
@@ -245,10 +246,32 @@ static int ramfb_key(void) {
     }
     return 0;
 }
+/* A Bochs display on PCI: QEMU's "bochs-display", and its plain VGA cards. */
+static volatile u32 *bochs(int w, int h, const char *file, int line) {
+    static volatile u8 *pixels, *regs;
+    if (!regs) {
+        u32 pci = 0;
+        while ((pci = pci_next(0x038000, pci)) && pci_get(pci, 0) != 0x11111234) {}
+        if (!pci) { /* the VGA cards are of another class */
+            while ((pci = pci_next(0x030000, pci)) && pci_get(pci, 0) != 0x11111234) {}
+        }
+        if (pci) pixels = pci_memory(pci, 0x10), regs = pci_memory(pci, 0x18);
+    }
+    if (!pixels || !regs) py_fail("OSError", "no display: start QEMU with -device ramfb", file, line);
+    if (w % 8) py_fail("ValueError", "the width must go in steps of 8", file, line);
+    buffers(w, h, file, line);
+    width = stride = w; height = h;
+    volatile u16 *dispi = (volatile u16 *)(regs + 0x500);
+    dispi[4] = 0;
+    dispi[1] = w; dispi[2] = h; dispi[3] = 32;
+    dispi[4] = 0x41; /* enabled, linear frame buffer */
+    regs[0x400] = 0x20; /* a VGA card shows nothing until this */
+    return (volatile u32 *)pixels;
+}
 static volatile u32 *display(int w, int h, const char *file, int line) {
     if (!w) w = 1280, h = 800;
     int key = ramfb_key();
-    if (!key) py_fail("OSError", "no display: start QEMU with -device ramfb", file, line);
+    if (!key) return bochs(w, h, file, line);
     buffers(w, h, file, line);
     width = stride = w; height = h;
     static struct __attribute__((packed, aligned(8))) { u64 address; u32 fourcc, flags, width, height, stride; } config;

@@ -27,9 +27,15 @@ Needs: `clang`, `ld.lld`, `grub-mkrescue`, `xorriso`, and `mtools` (for UEFI boo
 
 ## Language
 - `int` (64-bit), `float`, `bool`, `str`, `list`, `dict`, `set`, tuples and unpacking.
-- Functions with default and keyword arguments, `*args`, `lambda`, and functions passed as values.
-- Functions inside functions, closures, `nonlocal` and decorators.
-- Generators: `yield`, `yield from` and `next()`.
+- Functions with default and keyword arguments, `*args`, `**kwargs`, `*` and `**` in calls, `lambda`, and functions passed as values.
+- Functions inside functions, closures, `nonlocal` and decorators, also on methods, with `staticmethod`,
+  `classmethod` and `property`.
+- Generators: `yield`, `yield from`, `send()`, `next()` and `return` values. `map()`, `filter()` and
+  generator expressions are lazy.
+- Dictionary `keys()`, `values()` and `items()` are views.
+- Special methods: `__init__`, `__str__`, `__repr__`, `__eq__`, `__hash__`, comparisons, arithmetic and its
+  reflected forms, `__neg__`, `__len__`, `__bool__`, `__getitem__`, `__setitem__`, `__contains__`, `__iter__`
+  and `__next__`.
 - Classes with single and multiple inheritance, class variables, `super()` and `isinstance()`.
 - `None` for any type (`Optional[int]`, `str | None`, or just assigning it). Using a `None` value raises `TypeError`.
 - `del`, `:=` and `def` inside `if` or a loop.
@@ -44,13 +50,10 @@ Types are inferred; a variable or parameter keeps one type. Memory is garbage co
 See [KERNEL_MODULES.md](KERNEL_MODULES.md).
 
 ## Limits
-- No `**kwargs` or decorators on methods. The only special methods are `__init__`, `__str__` and `__repr__`. `*args` is a list, and a function that has it is called directly, not through a variable.
-- A generator cannot `return` a value or receive one with `send()`.
-- `map()`, `filter()`, `zip()`, `enumerate()` and generator expressions are lazy when assigned to a name or returned; written straight into another call they are built as lists. `dict.items()` is a list, not a view.
-- A `lambda` made inside a comprehension keeps that round's value.
-- A class variable is changed through the class that defines it, not through a subclass that only inherits it.
-- UEFI boot needs about 192 MB of RAM.
-- `kernel.sound` and `http` are x86 only. `kernel.gui` on ARM and RISC-V needs QEMU's `ramfb` display.
+- `*` unpacks into your own functions, `print()`, `min()` and `max()`, not into other built-ins, as in `zip(*rows)`.
+- UEFI boot needs about 96 MB of RAM.
+- The devices are QEMU's and VirtualBox's: an e1000 network card, AC'97 sound, and on ARM and RISC-V a `ramfb`,
+  `bochs-display` or VGA screen.
 - USB drivers have been tested in QEMU and VirtualBox, and the NVMe driver in QEMU, not on real hardware.
 
 ## License

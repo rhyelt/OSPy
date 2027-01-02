@@ -210,6 +210,9 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<(String, Vec<String>)> 
     if on_disk || c.uses.contains("input") || ["keyboard", "mouse", "gui", "usb"].iter().any(|m| has(m)) {
         units.extend(["usb.c", "xhci.c", "oldusb.c", "pci.c"]);
     }
+    if (has("sound") || has("http") || has("net")) && !units.contains(&"pci.c") {
+        units.push("pci.c");
+    }
     if has("usb") {
         units.push("usbinfo.c");
     }
@@ -220,6 +223,10 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<(String, Vec<String>)> 
         if has(module) {
             units.push(unit);
         }
+    }
+    // Both speak through the same network card and TCP.
+    if has("net") && !has("http") {
+        units.push("http.c");
     }
 
     // Stops a .bin from an older build being loaded into this kernel.
@@ -285,7 +292,7 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<(String, Vec<String>)> 
         "  .text : {{ *(.text*) }}\n  .rodata : {{ *(.rodata* .srodata*) }}\n  . = ALIGN(4096);\n  _roots_start = .;\n  .data : {{ *(.data* .sdata*) }}\n  \
          . = ALIGN(16);\n  _bss_start = .;\n  .bss : {{ *(.sbss* .bss*) *(COMMON) . = ALIGN(16); }}\n  _bss_end = .;\n  _roots_end = .;\n  \
          . = ALIGN(4096);\n  .prog (NOLOAD) : {{ _prog_start = .; . += {total}; _prog_end = .; }}\n  .heap (NOLOAD) : {{ *(.pagetables) *(.heap) }}\n  \
-         . = ALIGN(4096);\n  _ramfs = .;\n  .ramfs : {{ KEEP(*(.ramfs)) }}\n  /DISCARD/ : {{ *(.ARM.exidx*) }}\n}}\n"
+         . = ALIGN(4096);\n  _ramfs = .;\n  .ramfs : {{ KEEP(*(.ramfs)) }}\n  _image_end = .;\n  /DISCARD/ : {{ *(.ARM.exidx*) }}\n}}\n"
     ));
     write(&work.join("link.ld"), script)?;
     let kernel = if x86 { work.join("iso/boot/kernel.elf") } else { out.join(format!("{name}.elf")) };
@@ -353,6 +360,12 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<(String, Vec<String>)> 
         // A window for graphics, with a USB keyboard and mouse in it; otherwise the terminal is enough.
         add(&mut qemu, if has("gui") { &["-serial", "stdio", "-device", "ramfb"] } else { &["-nographic"] });
         add(&mut qemu, &["-kernel", &elf.to_string()]);
+        if has("sound") {
+            add(&mut qemu, &["-audiodev", "pa,id=snd", "-device", "AC97,audiodev=snd"]);
+        }
+        if has("http") || has("net") {
+            add(&mut qemu, &["-netdev", "user,id=net", "-device", "e1000,netdev=net"]);
+        }
         let disk_here = out.join("disk.img").is_file() && on_disk;
         if has("gui") || disk_here {
             add(&mut qemu, &["-device", "qemu-xhci,id=x"]);
@@ -388,8 +401,8 @@ pub fn build(folder: &Path, bits: Option<u32>) -> Result<(String, Vec<String>)> 
     if has("sound") {
         add(&mut qemu, &["-audiodev", "pa,id=snd", "-device", "AC97,audiodev=snd", "-machine", "pcspk-audiodev=snd"]);
     }
-    if has("http") {
-        add(&mut qemu, &["-nic", "user,model=e1000"]);
+    if has("http") || has("net") {
+        add(&mut qemu, &["-netdev", "user,id=net", "-device", "e1000,netdev=net"]);
     }
     report.push_str(&format!("\nRun:  {}", shown(&qemu)));
     Ok((report, qemu))

@@ -13,7 +13,15 @@ impl<'a> Compiler<'a> {
             if let Expr::Name(n) = &*a.value {
                 if let Some(Sym::Class(k)) = self.names[m].get(n.id.as_str()).cloned() {
                     if let Some(cname) = self.find_method(k, a.attr.as_str()) {
-                        return self.invoke(b, e, c, &cname, a.attr.as_str(), None);
+                        // `@staticmethod` and `@classmethod` have an unused first parameter.
+                        let unused = self.funcs[&cname].params.first().is_some_and(|p| p.0 == "__static" || p.0.starts_with("__cls_"));
+                        let this = unused.then(|| val("0", self.class_type(k)));
+                        return self.invoke(b, e, c, &cname, a.attr.as_str(), this);
+                    }
+                    if let Some((_, _, read, ty, _)) = self.class_attr(b, a) {
+                        let f = self.value(b, ty, read);
+                        let given = self.given(b, &c.args, &c.keywords)?;
+                        return self.apply_given(b, e, &f, given);
                     }
                 }
             }
@@ -53,12 +61,9 @@ impl<'a> Compiler<'a> {
         });
         if held {
             // A function value kept in a variable, list and so on.
-            if !c.keywords.is_empty() {
-                return Err(self.err(m, e, "SyntaxError", "keyword arguments need a function called by name"));
-            }
             let f = self.expr(b, &c.func)?;
-            let args = self.raw_args(b, c)?;
-            return self.apply(b, e, &f, args);
+            let given = self.given(b, &c.args, &c.keywords)?;
+            return self.apply_given(b, e, &f, given);
         }
         let name = dotted(&c.func).unwrap_or_default();
         if !b.local_names.contains(&name) {
@@ -78,12 +83,30 @@ impl<'a> Compiler<'a> {
         let place = self.place(m, e);
         let kind = self.kind(b, e, obj.ty)?;
         if let K::Class(k) = kind {
+            // A function that is a class variable is given the object, as a method is.
+            if self.find_method(k, name).is_none() && self.find_var(k, name).is_some_and(|v| matches!(self.t.kind(v.1), K::Func(_) | K::Var)) {
+                let (owner, ty, copied) = self.find_var(k, name).expect("just found");
+                let read = if copied {
+                    let (slot, _) = self.field(b, e, k, &obj.c, name, false)?;
+                    self.read_field(b, e, k, &obj.c, name, slot)
+                } else {
+                    self.var_value(owner, name)
+                };
+                let f = self.value(b, ty, read);
+                // The object goes first, before what the call gives.
+                let mut args = vec![Expr::Name(ast::ExprName { range: e.range(), id: "__obj".into(), ctx: ast::ExprContext::Load })];
+                args.extend(c.args.iter().cloned());
+                b.comps.push(("__obj".into(), obj.clone()));
+                let given = self.given(b, &args, &c.keywords);
+                b.comps.pop();
+                return self.apply_given(b, e, &f, given?);
+            }
             // A field holding a function can be called like a method.
             if self.find_method(k, name).is_none() && self.classes[k].family.iter().any(|x| self.classes[*x].fields.iter().any(|f| f.0 == name)) {
                 let (slot, ty) = self.field(b, e, k, &obj.c, name, false)?;
                 let f = self.value(b, ty, slot);
-                let args = self.raw_args(b, c)?;
-                return self.apply(b, e, &f, args);
+                let given = self.given(b, &c.args, &c.keywords)?;
+                return self.apply_given(b, e, &f, given);
             }
             return self.dispatch(b, e, c, k, name, obj);
         }
@@ -116,6 +139,17 @@ impl<'a> Compiler<'a> {
         let o = obj.c.clone();
         let none = val("0", NONE);
         match kind {
+            K::Gen(elem, sent, back) if name == "send" && c.args.len() == 1 => {
+                let v = self.raw(b, &c.args[0])?;
+                self.t.optional(sent);
+                let v = self.coerce(b, &c.args[0], v, sent)?;
+                let slot = self.slot(&v);
+                b.line(format!("if (!py_send({o}, {slot}, {place})) {{"));
+                self.stop(b, e, &o, back)?;
+                b.line("}".into());
+                let raw = self.unslot(&format!("py_gen_value({o})"), elem);
+                Ok(self.value(b, elem, raw))
+            }
             K::File => match (name, args.len()) {
                 ("read", 0) => Ok(self.value(b, STR, format!("py_read({o}, {place})"))),
                 ("write", 1) => {
@@ -132,7 +166,7 @@ impl<'a> Compiler<'a> {
             K::Str if name == "join" && args.len() == 1 => {
                 // Anything that can be looped over will do, as long as it gives strings.
                 let mut args = args;
-                if matches!(self.t.kind(args[0].ty), K::Str | K::Set(_) | K::Tuple(_) | K::Dict(..) | K::Gen(_)) {
+                if matches!(self.t.kind(args[0].ty), K::Str | K::Set(_) | K::Tuple(_) | K::Dict(..) | K::View(..) | K::Gen(..)) {
                     args[0] = self.collect(b, &c.args[0], args[0].clone())?;
                 }
                 let list = self.t.keyed("list[str]".into(), K::List(STR));
@@ -265,20 +299,11 @@ impl<'a> Compiler<'a> {
             K::Dict(k, x) => {
                 let kd = self.desc(k);
                 match (name, args.len()) {
-                    ("items", 0) => {
-                        let key = self.scoped(b, e, "items");
-                        let pair = self.t.tuple(format!("{key}p"), vec![k, x]);
-                        let ty = self.t.keyed(key, K::List(pair));
-                        let list = self.value(b, ty, format!("py_list({place})"));
-                        let i = b.temp();
-                        b.line(format!("for (i64 {i} = 0; {i} < ({o})->keys.len; {i}++) {{"));
-                        let t = b.temp();
-                        b.line(format!("List *{t} = py_list({place});"));
-                        b.line(format!("py_append({t}, ({o})->keys.items[{i}], {place});"));
-                        b.line(format!("py_append({t}, ({o})->vals.items[{i}], {place});"));
-                        b.line(format!("py_append({}, (u64)({t}), {place});", list.c));
-                        b.line("}".into());
-                        Ok(list)
+                    // Views are the dict itself, so they show it as it is when looked at.
+                    ("keys" | "values" | "items", 0) => {
+                        let which = VIEWS.iter().position(|v| *v == name).unwrap_or(0) as u8;
+                        let ty = self.t.keyed(format!("{name}{k},{x}"), K::View(k, x, which));
+                        Ok(self.value(b, ty, o))
                     }
                     ("get", 1) => {
                         let key = self.coerce(b, e, args[0].clone(), k)?;
@@ -311,12 +336,6 @@ impl<'a> Compiler<'a> {
                         let key = self.slot(&key);
                         let raw = self.unslot(&format!("py_dict_pop({o}, {key}, &{kd}, {place})"), x);
                         Ok(self.value(b, x, raw))
-                    }
-                    ("keys", 0) | ("values", 0) => {
-                        let elem = if name == "keys" { k } else { x };
-                        let field = if name == "keys" { "keys" } else { "vals" };
-                        let ty = self.t.keyed(format!("listof{elem}"), K::List(elem));
-                        Ok(self.value(b, ty, format!("py_list_slice(&({o})->{field}, 0, 9223372036854775807LL, {place})")))
                     }
                     ("clear", 0) => {
                         b.line(format!("py_clear(&({o})->keys); py_clear(&({o})->vals);"));

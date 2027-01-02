@@ -4,7 +4,10 @@ Only imported modules are built. Import with `import kernel.screen`, `import ker
 or `from kernel import screen`.
 
 ## kernel.time
-`now()`, `time()`, `sleep(seconds)`, `sleep_ms(ms)`
+`now()`, `time()`, `sleep(seconds)`, `sleep_ms(ms)`, `ms()`
+
+`time()` is the clock in whole seconds. `ms()` counts milliseconds since the OS started, for measuring how long
+something took and for moving things at the same speed on every machine.
 
 On x86 the CPU halts while sleeping or waiting for a key.
 
@@ -147,7 +150,7 @@ drawing, starting again at the top after `clear()`.
 `show()` waits so that at most 60 frames a second are drawn (`fps(30)` to change, `fps(0)` for no limit)
 and writes only what changed. The CPU sleeps while waiting.
 
-On ARM and RISC-V the picture is QEMU's `ramfb`, with a USB keyboard and mouse. The build prints the
+On ARM and RISC-V the picture is QEMU's `ramfb`, or a `bochs-display` or VGA card, with a USB keyboard and mouse. The build prints the
 command with the devices in it.
 
 ## kernel.keyboard
@@ -170,6 +173,27 @@ Positions are text cells, or pixels while `kernel.gui` is on.
 ## kernel.http
 `get(url)`, `post(url, body)`
 
+## kernel.net
+One TCP connection at a time, for talking to your own servers.
+
+| Call | Does |
+|---|---|
+| `connect(host, port, timeout=10)` | Connects, closing any earlier connection. |
+| `send(data)` | Sends a str and waits until it has arrived. |
+| `recv(timeout=10)` | What has arrived, waiting if nothing has. `""` once the other end has closed. |
+| `ready()` | `True` if `recv()` would return at once. |
+| `close()` | Ends the connection. |
+
+```python
+import kernel.net
+
+kernel.net.connect("10.0.2.2", 7000)   # the computer running QEMU
+kernel.net.send("hello\n")
+print(kernel.net.recv())
+```
+
+Data arrives in pieces of any size. It does not listen for connections.
+
 ## Limits
 - Tasks are cooperative: they switch on `pause()`, `sleep()` or while waiting for input.
 - `run()` takes a `.bin` from the same build. Each has its own memory, so programs can run one another,
@@ -182,11 +206,11 @@ Positions are text cells, or pixels while `kernel.gui` is on.
   The sum is kept just after the contents. When a file fills its last cluster, that takes one more,
   which `fsck` and `chkdsk` report as a chain longer than the file; letting them shorten it loses
   only the sum.
-- `sound`: PC speaker, and AC'97 for WAV files (16-bit).
-- `http`: e1000 network card with QEMU/VirtualBox NAT addresses; no `https`.
-- `gui`: the firmware's screen or the VirtualBox and QEMU display adapters on x86, `ramfb` elsewhere.
+- `sound`: AC'97 for WAV files (16-bit). `beep()` uses the PC speaker on x86 and the card elsewhere.
+- `http` and `net`: e1000 network card with QEMU/VirtualBox NAT addresses; no `https` or TLS.
+- `gui`: the firmware's screen or the VirtualBox and QEMU display adapters on x86; `ramfb`, `bochs-display`
+  or VGA elsewhere.
   `mouse`: PS/2 (x86) or USB.
-- `sound` and `http` are x86 only.
 - `aarch64`, `arm`, `riscv64` and `riscv32`: QEMU `virt` machine only, with a serial console (and a
   `ramfb` window for `gui`).
 

@@ -1,6 +1,6 @@
-/* kernel.http: Intel e1000 network card, ARP, IPv4, DNS, TCP and HTTP/1.0.
+/* kernel.http and kernel.net: Intel e1000 network card, ARP, IPv4, DNS, TCP and HTTP/1.0.
  * Uses the fixed addresses of QEMU and VirtualBox NAT networking. */
-#include "x86_io.h"
+#include "usb.h" /* PCI and memory barriers, on every processor */
 
 #define MY_IP 0x0A00020F   /* 10.0.2.15 */
 #define GATEWAY 0x0A000202 /* 10.0.2.2 */
@@ -19,8 +19,6 @@ static u8 mac[6], gw_mac[6];
 static int have_gw;
 
 static void wait_step(void) { py_wait(); }
-/* Keeps the compiler from moving packet bytes across the words that hand a buffer over. */
-static void barrier(void) { __asm__ volatile("" : : : "memory"); }
 static void put16(u8 *p, u32 v) { p[0] = v >> 8; p[1] = v; }
 static void put32(u8 *p, u32 v) { put16(p, v >> 16); put16(p + 2, v); }
 static u32 get16(const u8 *p) { return p[0] << 8 | p[1]; }
@@ -28,23 +26,25 @@ static u32 get32(const u8 *p) { return get16(p) << 16 | get16(p + 2); }
 
 static void card_init(const char *file, int line) {
     if (regs) return;
-    u32 pci = pci_find(0x8086, 0x100E);
+    u32 pci = 0;
+    while ((pci = pci_next(0x020000, pci)) && pci_get(pci, 0) != 0x100E8086) {}
     if (!pci) py_fail("OSError", "no e1000 network card found", file, line);
-    regs = (volatile u32 *)(u64)(pci_read(pci, 0x10) & ~15u);
+    regs = (volatile u32 *)pci_memory(pci, 0x10);
+    if (!regs) py_fail("OSError", "the network card cannot be reached", file, line);
     regs[0xD8 / 4] = 0xFFFFFFFF;                 /* no interrupts */
     regs[0] |= 1 << 6;                           /* link up */
     u32 lo = regs[0x5400 / 4], hi = regs[0x5404 / 4];
     for (int i = 0; i < 4; i++) mac[i] = lo >> (8 * i);
     mac[4] = hi; mac[5] = hi >> 8;
     for (int i = 0; i < RING; i++) {
-        rx[i].addr = (u64)rxbuf[i];
-        tx[i].addr = (u64)txbuf[i];
+        rx[i].addr = (__UINTPTR_TYPE__)rxbuf[i];
+        tx[i].addr = (__UINTPTR_TYPE__)txbuf[i];
         tx[i].status = 1;
     }
-    regs[0x2800 / 4] = (u32)(u64)rx; regs[0x2804 / 4] = 0;
+    regs[0x2800 / 4] = (u32)(__UINTPTR_TYPE__)rx; regs[0x2804 / 4] = 0;
     regs[0x2808 / 4] = sizeof rx; regs[0x2810 / 4] = 0; regs[0x2818 / 4] = RING - 1;
     regs[0x100 / 4] = 2 | (1 << 15) | (1 << 26); /* enable, broadcast, strip CRC */
-    regs[0x3800 / 4] = (u32)(u64)tx; regs[0x3804 / 4] = 0;
+    regs[0x3800 / 4] = (u32)(__UINTPTR_TYPE__)tx; regs[0x3804 / 4] = 0;
     regs[0x3808 / 4] = sizeof tx; regs[0x3810 / 4] = 0; regs[0x3818 / 4] = 0;
     regs[0x400 / 4] = 2 | 8 | (0x0F << 4) | (0x40 << 12);
 }
@@ -180,26 +180,112 @@ static u32 lookup(const char *host, const char *file, int line) {
     py_fail("OSError", "no answer from the DNS server", file, line);
 }
 
-static struct { u32 ip, seq, ack; u16 port, local; } tcp;
+/* One connection: what is ours to send next, what we expect, and what came in. */
+typedef struct {
+    u32 ip, seq, ack, acked;    /* `acked` is how far the other end says it has our data */
+    u16 port, local;
+    u8 open, closed;            /* `closed`: the other end has said its last */
+    char *data;
+    i64 n, cap;
+} Conn;
 
-static void segment(u8 flags, const char *data, u32 n) {
+static void segment(Conn *c, u8 flags, const char *data, u32 n) {
     u32 head = flags & 2 ? 24 : 20;
-    u8 *t = ip_start(tcp.ip, 6, head + n);
-    put16(t, tcp.local); put16(t + 2, tcp.port); put32(t + 4, tcp.seq); put32(t + 8, tcp.ack);
+    u8 *t = ip_start(c->ip, 6, head + n);
+    put16(t, c->local); put16(t + 2, c->port); put32(t + 4, c->seq); put32(t + 8, c->ack);
     t[12] = head / 4 << 4; t[13] = flags; put16(t + 14, 16384); put32(t + 16, 0);
     if (flags & 2) t[20] = 2, t[21] = 4, put16(t + 22, 1460);
     for (u32 i = 0; i < n; i++) t[head + i] = data[i];
-    put16(t + 16, ~sum(t, head + n, pseudo(tcp.ip, 6, head + n)));
+    put16(t + 16, ~sum(t, head + n, pseudo(c->ip, 6, head + n)));
     send(20 + head + n);
+}
+
+/* Takes in one packet of the connection, if one is waiting; 0 if the card had none for it. */
+static int step(Conn *c, const char *file, int line) {
+    u32 len;
+    const u8 *t = receive(6, &len);
+    if (!t || len < 20 || get16(t) != c->port || get16(t + 2) != c->local) return 0;
+    u32 head = (t[12] >> 4) * 4, seq = get32(t + 4);
+    if (head < 20 || head > len) return 0;
+    if (t[13] & 4) {
+        int was = c->open;
+        c->open = 0;
+        py_fail("ConnectionError", was ? "connection reset" : "connection refused", file, line);
+    }
+    if (!c->open) {
+        if ((t[13] & 0x12) != 0x12) return 0;
+        c->acked = ++c->seq;
+        c->ack = seq + 1;
+        c->open = 1;
+        segment(c, 0x10, 0, 0); /* the other end may speak first */
+        return 1;
+    }
+    u32 size = len - head;
+    if ((t[13] & 0x10) && (int)(get32(t + 8) - c->acked) > 0) c->acked = get32(t + 8);
+    if (seq == c->ack && !c->closed) {
+        if (c->n + size > c->cap) {
+            i64 cap = c->cap ? c->cap : 4096;
+            while (c->n + size > cap) cap *= 2;
+            if (cap > 8 * 1024 * 1024) py_fail("MemoryError", "too much data is waiting", file, line);
+            char *bigger = py_alloc(cap, file, line);
+            for (i64 k = 0; k < c->n; k++) bigger[k] = c->data[k];
+            c->data = bigger;
+            c->cap = cap;
+        }
+        for (u32 k = 0; k < size; k++) c->data[c->n++] = t[head + k];
+        c->ack += size;
+        if (t[13] & 1) { c->ack++; c->closed = 1; }
+    }
+    /* Said again for anything repeated, so the other end stops sending it. */
+    if (size || (t[13] & 1)) segment(c, 0x10, 0, 0);
+    return 1;
+}
+
+static void dial(Conn *c, const char *host, u32 port, i64 ms, const char *file, int line) {
+    card_init(file, line);
+    find_gateway(file, line);
+    u32 ip = lookup(host, file, line);
+    *c = (Conn){.ip = ip, .port = port, .local = 49152 + hw_us() % 16000, .seq = (u32)hw_us()};
+    for (u64 end = hw_us() + ms * 1000, again = 0; !c->open;) {
+        if (hw_us() > end) py_fail("TimeoutError", "connection timed out", file, line);
+        if (hw_us() > again) { segment(c, 0x02, 0, 0); again = hw_us() + 1000000; }
+        if (!step(c, file, line)) wait_step();
+    }
+}
+
+/* Sends everything, a packet at a time, waiting for each to arrive. */
+static void put(Conn *c, const char *data, i64 n, const char *file, int line) {
+    while (n) {
+        u32 size = n < 1400 ? n : 1400, end = c->seq + size;
+        for (u64 limit = hw_us() + 10000000, again = 0; (int)(c->acked - end) < 0;) {
+            if (hw_us() > limit) py_fail("TimeoutError", "server stopped answering", file, line);
+            if (hw_us() > again) { segment(c, 0x18, data, size); again = hw_us() + 1000000; }
+            if (!step(c, file, line)) wait_step();
+        }
+        c->seq = end;
+        data += size;
+        n -= size;
+    }
+}
+
+static void hang_up(Conn *c) {
+    if (c->open) segment(c, 0x11, 0, 0);
+    c->open = 0;
+}
+
+static void host_name(const char *data, i64 n, char host[256], const char *file, int line) {
+    if (!n || n > 255) py_fail("ValueError", "bad host name", file, line);
+    for (i64 i = 0; i < n; i++) host[i] = data[i];
+    host[n] = 0;
 }
 
 static const Str *request(const char *method, const Str *url, const Str *body, const char *file, int line) {
     if (url->len < 8 || py_find(url, py_str_new("http://", 7, file, line)) != 0)
         py_fail("ValueError", "URL must start with http:// (https is not supported)", file, line);
     char host[256];
-    i64 i = 7, h = 0;
-    while (i < url->len && url->data[i] != '/' && url->data[i] != ':' && h < 255) host[h++] = url->data[i++];
-    host[h] = 0;
+    i64 i = 7;
+    while (i < url->len && url->data[i] != '/' && url->data[i] != ':') i++;
+    host_name(url->data + 7, i - 7, host, file, line);
     u32 port = 80;
     if (i < url->len && url->data[i] == ':')
         for (port = 0, i++; i < url->len && url->data[i] >= '0' && url->data[i] <= '9'; i++) port = port * 10 + url->data[i] - '0';
@@ -217,64 +303,20 @@ static const Str *request(const char *method, const Str *url, const Str *body, c
         q = py_concat(q, py_cstr("\r\n\r\n"), file, line);
         q = py_concat(q, body, file, line);
     } else q = py_concat(q, py_cstr("\r\n"), file, line);
-    if (q->len > 1400) py_fail("ValueError", "request is too long", file, line);
 
-    card_init(file, line);
-    find_gateway(file, line);
-    tcp.ip = lookup(host, file, line);
-    tcp.port = port;
-    tcp.local = 49152 + (hw_us() % 16000);
-    tcp.seq = (u32)hw_us();
-    tcp.ack = 0;
-
-    int open = 0;
-    for (int tries = 0; tries < 5 && !open; tries++) {
-        segment(0x02, 0, 0);
-        for (u64 end = hw_us() + 1000000; hw_us() < end && !open; wait_step()) {
-            u32 len;
-            const u8 *t = receive(6, &len);
-            if (!t || get16(t) != tcp.port || get16(t + 2) != tcp.local) continue;
-            if (t[13] & 4) py_fail("ConnectionError", "connection refused", file, line);
-            if ((t[13] & 0x12) == 0x12) { tcp.seq++; tcp.ack = get32(t + 4) + 1; open = 1; }
-        }
+    static Conn c;
+    dial(&c, host, port, 5000, file, line);
+    put(&c, q->data, q->len, file, line);
+    for (u64 quiet = hw_us() + 10000000; !c.closed;) {
+        if (step(&c, file, line)) quiet = hw_us() + 10000000;
+        else if (hw_us() > quiet) py_fail("TimeoutError", "server stopped answering", file, line);
+        else wait_step();
     }
-    if (!open) py_fail("TimeoutError", "connection timed out", file, line);
+    hang_up(&c);
 
-    i64 cap = 65536, n = 0;
-    char *got = py_alloc(cap, file, line);
-    segment(0x18, q->data, q->len);
-    u64 quiet = hw_us() + 10000000, resend = hw_us() + 1000000;
-    int closed = 0, acked = 0;
-    while (!closed) {
-        u32 len;
-        const u8 *t = receive(6, &len);
-        if (hw_us() > quiet) py_fail("TimeoutError", "server stopped answering", file, line);
-        if (!t) {
-            if (!acked && hw_us() > resend) { segment(0x18, q->data, q->len); resend = hw_us() + 1000000; }
-            wait_step();
-            continue;
-        }
-        if (get16(t) != tcp.port || get16(t + 2) != tcp.local) continue;
-        if (t[13] & 4) py_fail("ConnectionError", "connection reset", file, line);
-        u32 head = (t[12] >> 4) * 4, size = len - head, seq = get32(t + 4);
-        if (len < 20 || head < 20 || head > len) continue;
-        if (!acked && (t[13] & 0x10) && get32(t + 8) == tcp.seq + q->len) { acked = 1; tcp.seq += q->len; }
-        if (seq == tcp.ack) {
-            if (n + size > cap) {
-                while (n + size > cap) cap *= 2;
-                if (cap > 8 * 1024 * 1024) py_fail("MemoryError", "response is too large", file, line);
-                char *bigger = py_alloc(cap, file, line);
-                for (i64 k = 0; k < n; k++) bigger[k] = got[k];
-                got = bigger;
-            }
-            for (u32 k = 0; k < size; k++) got[n++] = t[head + k];
-            tcp.ack += size;
-            if (t[13] & 1) { tcp.ack++; closed = 1; }
-        }
-        if (size || (t[13] & 1)) { segment(0x10, 0, 0); quiet = hw_us() + 10000000; }
-    }
-    segment(0x11, 0, 0);
-
+    char *got = c.data;
+    i64 n = c.n;
+    c.data = 0;
     if (n < 12) py_fail("OSError", "bad answer from server", file, line);
     int status = (got[9] - '0') * 100 + (got[10] - '0') * 10 + got[11] - '0';
     i64 start = 0;
@@ -286,3 +328,44 @@ static const Str *request(const char *method, const Str *url, const Str *body, c
 
 const Str *k_http_get(const Str *url, const char *file, int line) { return request("GET ", url, 0, file, line); }
 const Str *k_http_post(const Str *url, const Str *body, const char *file, int line) { return request("POST ", url, body, file, line); }
+
+/* ----- kernel.net: one TCP connection of the program's own ----- */
+static Conn net;
+
+static Conn *linked(const char *file, int line) {
+    if (!net.open) py_fail("OSError", "not connected; call kernel.net.connect() first", file, line);
+    return &net;
+}
+void k_net_connect(const Str *host, i64 port, double timeout, const char *file, int line) {
+    if (port < 1 || port > 65535 || !(timeout > 0 && timeout < 1e6)) py_fail("ValueError", "bad port or timeout", file, line);
+    char name[256];
+    host_name(host->data, host->len, name, file, line);
+    hang_up(&net);
+    dial(&net, name, port, timeout * 1000, file, line);
+}
+void k_net_send(const Str *data, const char *file, int line) { put(linked(file, line), data->data, data->len, file, line); }
+/* What has arrived, waiting for something if nothing has; "" once the other end has closed. */
+const Str *k_net_recv(double timeout, const char *file, int line) {
+    Conn *c = linked(file, line);
+    if (!(timeout >= 0 && timeout < 1e6)) py_fail("ValueError", "bad timeout", file, line);
+    for (u64 end = hw_us() + (u64)(timeout * 1000000);;) {
+        while (step(c, file, line) && !c->closed && c->n < 65536) {}
+        if (c->n || c->closed) break;
+        if (hw_us() >= end) py_fail("TimeoutError", "nothing arrived", file, line);
+        wait_step();
+    }
+    const Str *out = py_str_new(c->data, c->n, file, line);
+    c->n = 0;
+    return out;
+}
+/* Whether recv() would return at once. */
+_Bool k_net_ready(const char *file, int line) {
+    Conn *c = linked(file, line);
+    while (step(c, file, line) && c->n < 65536) {}
+    return c->n || c->closed;
+}
+void k_net_close(const char *file, int line) {
+    hang_up(&net);
+    net.data = 0;
+    net.n = net.cap = 0;
+}

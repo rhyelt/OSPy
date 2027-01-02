@@ -85,8 +85,8 @@ impl<'a> Compiler<'a> {
                 Ok(self.value(b, STR, format!("py_type({slot}, &{d}, 0, {place})")))
             }
             Expr::Attribute(a) => {
-                if let Some((slot, ty, _)) = self.class_attr(b, a) {
-                    return Ok(self.value(b, ty, slot));
+                if let Some((_, _, read, ty, _)) = self.class_attr(b, a) {
+                    return Ok(self.value(b, ty, read));
                 }
                 if let Some(v) = dotted(e).and_then(|d| self.resolve_module(b, &d)).and_then(|p| self.constant(b, e, &p)) {
                     return v;
@@ -101,6 +101,9 @@ impl<'a> Compiler<'a> {
                 }
                 let obj = self.expr(b, &a.value)?;
                 match self.kind(b, e, obj.ty)? {
+                    K::Class(c) if self.has_method(c, &[&format!("__get_{}", a.attr)]) => {
+                        Ok(self.special(b, e, &obj, &format!("__get_{}", a.attr), &[])?.expect("has a getter"))
+                    }
                     K::Class(c) => {
                         let (slot, ty) = self.field(b, e, c, &obj.c, a.attr.as_str(), false)?;
                         let slot = self.read_field(b, e, c, &obj.c, a.attr.as_str(), slot);
@@ -129,6 +132,10 @@ impl<'a> Compiler<'a> {
                     return Ok(self.value(b, BOOL, format!("!{t}")));
                 }
                 match self.kind(b, e, v.ty)? {
+                    K::Class(_) if u.op == ast::UnaryOp::USub => match self.special(b, e, &v, "__neg__", &[])? {
+                        Some(out) => Ok(out),
+                        None => Err(self.err(m, e, "TypeError", format!("bad operand: {}", self.t.name(v.ty)))),
+                    },
                     K::Float if u.op == ast::UnaryOp::USub => Ok(self.value(b, FLOAT, format!("-{}", v.c))),
                     K::Float if u.op == ast::UnaryOp::UAdd => Ok(v),
                     K::Int | K::Bool => Ok(match u.op {
@@ -192,6 +199,12 @@ impl<'a> Compiler<'a> {
             }
             Expr::Subscript(s) => {
                 let v = self.expr(b, &s.value)?;
+                if matches!(self.t.kind(v.ty), K::Class(_)) && !s.slice.is_slice_expr() {
+                    let i = self.raw(b, &s.slice)?;
+                    if let Some(out) = self.special(b, e, &v, "__getitem__", &[i])? {
+                        return Ok(out);
+                    }
+                }
                 if let Expr::Slice(r) = &*s.slice {
                     let ends = self.slice_ends(b, r)?;
                     if let Some(x) = &r.step {
@@ -395,6 +408,23 @@ impl<'a> Compiler<'a> {
                 self.joined(b, e, pieces)
             }
             Expr::Call(c) => self.call(b, e, c),
+            Expr::Yield(y) => {
+                let Some((elem, sent, _)) = b.yields else {
+                    return Err(self.err(m, e, "SyntaxError", "`yield` belongs inside a function"));
+                };
+                let v = match &y.value {
+                    Some(x) => self.raw(b, x)?,
+                    None => val("0", NONE),
+                };
+                let v = self.coerce(b, e, v, elem)?;
+                let slot = self.slot(&v);
+                b.line(format!("py_yield(gen, {slot});"));
+                // `next()` sends None.
+                self.t.optional(sent);
+                let raw = self.unslot("py_gen_sent(gen)", sent);
+                Ok(self.value(b, sent, raw))
+            }
+            Expr::YieldFrom(y) => self.yield_from(b, e, &y.value),
             Expr::NamedExpr(n) => {
                 let v = self.raw(b, &n.value)?;
                 self.assign(b, &n.target, v)?;
@@ -608,6 +638,37 @@ impl<'a> Compiler<'a> {
         use ast::Operator as O;
         let place = self.place(b.m, node);
         let (lk, rk) = (self.kind(b, node, l.ty)?, self.kind(b, node, r.ty)?);
+        if matches!(lk, K::Class(_)) {
+            let name = match op {
+                O::Add => "__add__",
+                O::Sub => "__sub__",
+                O::Mult => "__mul__",
+                O::Div => "__truediv__",
+                O::FloorDiv => "__floordiv__",
+                O::Mod => "__mod__",
+                O::Pow => "__pow__",
+                _ => "",
+            };
+            if let Some(out) = self.special(b, node, &l, name, std::slice::from_ref(&r))? {
+                return Ok(out);
+            }
+        }
+        // The right side's turn, as in `1 + money`.
+        if matches!(rk, K::Class(_)) {
+            let name = match op {
+                O::Add => "__radd__",
+                O::Sub => "__rsub__",
+                O::Mult => "__rmul__",
+                O::Div => "__rtruediv__",
+                O::FloorDiv => "__rfloordiv__",
+                O::Mod => "__rmod__",
+                O::Pow => "__rpow__",
+                _ => "",
+            };
+            if let Some(out) = self.special(b, node, &r, name, std::slice::from_ref(&l))? {
+                return Ok(out);
+            }
+        }
         if lk == K::Var || rk == K::Var {
             // A str or list on one side decides the result.
             if op == O::Add || op == O::Mult {
@@ -751,18 +812,52 @@ impl<'a> Compiler<'a> {
                     let (d, slot) = (self.desc(e), self.slot(&v));
                     format!("{not}({find}({}, {slot}, &{d}) >= 0)", r.c)
                 }
-                K::Dict(k, _) => {
+                K::View(.., which) if which != 0 => {
+                    let here = Expr::Constant(ast::ExprConstant { range: node.range(), value: ast::Constant::None, kind: None });
+                    let all = self.collect(b, &here, r.clone())?;
+                    let K::List(e) = self.t.kind(all.ty) else { unreachable!() };
+                    let v = self.coerce(b, node, l.clone(), e)?;
+                    let (d, slot) = (self.desc(e), self.slot(&v));
+                    format!("{not}(py_list_find({}, {slot}, &{d}) >= 0)", all.c)
+                }
+                K::Dict(k, _) | K::View(k, ..) => {
                     let v = self.coerce(b, node, l.clone(), k)?;
                     let (d, slot) = (self.desc(k), self.slot(&v));
                     format!("{not}py_dict_has({}, {slot}, &{d})", r.c)
                 }
                 K::Var => "0".into(),
+                K::Class(_) if self.has_method(match rk { K::Class(c) => c, _ => 0 }, &["__contains__"]) => {
+                    match self.special(b, node, r, "__contains__", std::slice::from_ref(l))? {
+                        Some(found) => format!("{not}{}", found.c),
+                        None => return Err(self.err(b.m, node, "TypeError", format!("`in` does not work on {}", self.t.name(r.ty)))),
+                    }
+                }
                 _ => return Err(self.err(b.m, node, "TypeError", format!("`in` does not work on {}", self.t.name(r.ty)))),
             });
         }
         if lk == K::Var || rk == K::Var {
             self.unify(b.m, node, l.ty, r.ty)?;
             return Ok("0".into());
+        }
+        if matches!(lk, K::Class(_)) || matches!(rk, K::Class(_)) {
+            // Each comparison, and the one to ask of the other object if this one lacks it.
+            let pair = match op {
+                C::Lt => Some(("__lt__", "__gt__")),
+                C::Gt => Some(("__gt__", "__lt__")),
+                C::LtE => Some(("__le__", "__ge__")),
+                C::GtE => Some(("__ge__", "__le__")),
+                _ => None,
+            };
+            if let Some((mine, theirs)) = pair {
+                let out = match self.special(b, node, l, mine, std::slice::from_ref(r))? {
+                    Some(v) => Some(v),
+                    None => self.special(b, node, r, theirs, std::slice::from_ref(l))?,
+                };
+                return match out {
+                    Some(v) => Ok(self.truth(&v)),
+                    None => Err(self.err(b.m, node, "TypeError", format!("these objects need `{mine}` to be compared this way"))),
+                };
+            }
         }
         let symbol = match op {
             C::Eq => "==",
@@ -793,5 +888,46 @@ impl<'a> Compiler<'a> {
             return Ok(format!("{not}py_eq({a}, {c}, &{d})"));
         }
         Err(self.err(b.m, node, "TypeError", format!("cannot compare {} with {}", self.t.name(l.ty), self.t.name(r.ty))))
+    }
+
+    /// `yield from x`: passes its values on, and for a generator what is sent to
+    /// it, then is what it returned.
+    fn yield_from(&mut self, b: &mut Body, e: &Expr, from: &Expr) -> Result<Val> {
+        let m = b.m;
+        let Some((elem, sent, _)) = b.yields else {
+            return Err(self.err(m, e, "SyntaxError", "`yield` belongs inside a function"));
+        };
+        let generator = match from {
+            Expr::Call(c) if matches!(dotted(&c.func).as_deref(), Some("range" | "zip" | "enumerate")) => None,
+            _ => Some(self.expr(b, from)?),
+        };
+        if let Some(g) = &generator {
+            if let K::Gen(y, s, back) = self.kind(b, e, g.ty)? {
+                self.unify(m, e, sent, s)?;
+                let place = self.place(m, e);
+                b.line(format!("for (_Bool more = py_next({0}, {place}); more; more = py_send({0}, py_gen_sent(gen), {place})) {{", g.c));
+                let raw = self.unslot(&format!("py_gen_value({})", g.c), y);
+                let item = self.value(b, y, raw);
+                let item = self.coerce(b, e, item, elem)?;
+                let slot = self.slot(&item);
+                b.line(format!("py_yield(gen, {slot});"));
+                b.line("}".into());
+                let raw = self.unslot(&format!("py_gen_result({})", g.c), back);
+                return Ok(self.value(b, back, raw));
+            }
+        }
+        let item = match generator {
+            Some(v) => {
+                let i = b.temp();
+                vec![self.over(b, from, v, &i)?]
+            }
+            None => self.open_loop(b, from)?,
+        };
+        let [item] = <[Val; 1]>::try_from(item).map_err(|_| self.err(m, e, "SyntaxError", "`yield from` needs one value at a time"))?;
+        let v = self.coerce(b, e, item, elem)?;
+        let slot = self.slot(&v);
+        b.line(format!("py_yield(gen, {slot});"));
+        b.line("}".into());
+        Ok(val("0", NONE))
     }
 }

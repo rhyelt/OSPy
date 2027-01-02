@@ -19,8 +19,11 @@ struct Desc {
     const Desc *const *items; /* tuple element types */
     int n;
     const Str *(*repr)(void *);/* class __repr__ */
+    _Bool (*eq)(void *, void *), (*lt)(void *, void *), (*truth)(void *); /* __eq__, __lt__, __bool__ */
+    i64 (*len)(void *);
+    i64 (*hash)(void *);       /* __len__ */
 };
-enum { D_INT, D_FLOAT, D_BOOL, D_STR, D_LIST, D_DICT, D_OBJ, D_NONE, D_TUPLE, D_SET, D_FUNC, D_OPT };
+enum { D_INT, D_FLOAT, D_BOOL, D_STR, D_LIST, D_DICT, D_OBJ, D_NONE, D_TUPLE, D_SET, D_FUNC, D_OPT, D_STAR }; /* D_STAR: *args, a list that prints as a tuple */
 /* A function value: its code, then the variables it captured. */
 typedef struct { void *fn; u64 cap[]; } Closure;
 typedef struct { List keys, vals; } Dict; /* ponytail: linear lookup; hash when dicts get big */
@@ -54,6 +57,12 @@ Gen *py_gen(void (*body)(Gen *), int args, const char *file, int line);
 u64 *py_gen_args(Gen *g);
 u64 py_gen_value(const Gen *g);
 _Bool py_next(Gen *g, const char *file, int line);
+_Bool py_send(Gen *g, u64 sent, const char *file, int line);
+u64 py_gen_sent(const Gen *g);
+u64 py_gen_result(const Gen *g);
+void py_gen_return(Gen *g, u64 value);
+_Bool py_gen_returned(Gen *g);
+i64 py_hash(u64 v, const Desc *d);
 void py_yield(Gen *g, u64 value);
 void py_push(Handler *h);
 void py_pop(void);
@@ -130,6 +139,20 @@ double py_exp(double x);
 static inline u64 py_f2s(double d) { union { double d; u64 u; } x = {.d = d}; return x.u; }
 static inline double py_s2f(u64 u) { union { double d; u64 u; } x = {.u = u}; return x.d; }
 
+/* ----- objects with special methods ----- */
+static inline _Bool py_true(void *p) {
+    if (!p) return 0;
+    const Desc *d = *(const Desc *const *)p;
+    return d->truth ? d->truth(p) : d->len ? d->len(p) != 0 : 1;
+}
+static inline i64 py_len(void *p, const char *file, int line) {
+    const Desc *d = p ? *(const Desc *const *)p : 0;
+    if (!d || !d->len) py_fail("TypeError", "object has no len()", file, line);
+    i64 n = d->len(p);
+    if (n < 0) py_fail("ValueError", "__len__() should return >= 0", file, line);
+    return n;
+}
+
 /* ----- lists and dicts ----- */
 List *py_list(const char *file, int line);
 void py_set(List *l, i64 i, u64 v, const char *file, int line);
@@ -187,6 +210,12 @@ const Str *k_time_now(const char *file, int line);
 i64 k_time_time(const char *file, int line);
 void k_time_sleep(double seconds, const char *file, int line);
 void k_time_sleep_ms(i64 ms, const char *file, int line);
+i64 k_time_ms(const char *file, int line);
+void k_net_connect(const Str *host, i64 port, double timeout, const char *file, int line);
+void k_net_send(const Str *data, const char *file, int line);
+const Str *k_net_recv(double timeout, const char *file, int line);
+_Bool k_net_ready(const char *file, int line);
+void k_net_close(const char *file, int line);
 void fs_init(void);
 File *py_open(const Str *path, const Str *mode, const char *file, int line);
 const Str *py_read(File *f, const char *file, int line);

@@ -6,7 +6,15 @@
 #define UNITS (HEAP / GRAIN)
 #define MARKS 65536
 
+/* A PC's heap is chosen when it starts, so that the boot loader needs room for the code only.
+   Elsewhere the memory of the machine is known and it is part of the kernel. */
+#if defined(__x86_64__) || defined(__i386__)
+extern u8 *hw_heap(u64 *bytes); /* cuts *bytes down to what there is */
+static u8 *heap;
+#else
 __attribute__((section(".heap"), aligned(16))) static u8 heap[HEAP];
+#endif
+static u32 units = UNITS;
 /* Collector tables live outside .bss so that they are not scanned as roots. */
 __attribute__((section(".heap"))) static u8 starts[UNITS / 8];
 __attribute__((section(".heap"))) static u32 marks[MARKS];
@@ -24,7 +32,7 @@ static void set_start(u32 u) { starts[u / 8] |= 1 << (u % 8); }
 
 typedef unsigned long word; /* the size of a pointer */
 static void mark_word(word w) {
-    if (w < (word)heap || w >= (word)heap + HEAP) return;
+    if (w < (word)heap || w - (word)heap >= (u64)units * GRAIN) return;
     u32 u = (u32)((w - (word)heap) / GRAIN);
     while (!(starts[u / 8] & (1 << (u % 8)))) {
         if (!u) return;
@@ -74,7 +82,7 @@ static void collect(void) {
     drain();
     while (overflowed) {
         overflowed = 0;
-        for (u32 u = 0; u < UNITS; u += block_at(u)->units)
+        for (u32 u = 0; u < units; u += block_at(u)->units)
             if (block_at(u)->state == MARKED) {
                 trace(block_at(u));
                 drain();
@@ -83,7 +91,7 @@ static void collect(void) {
     /* Sweep, joining neighbouring free blocks. */
     free_list = 0;
     Block *last = 0, **tail = &free_list; /* kept in address order, so low space fills first */
-    for (u32 u = 0; u < UNITS;) {
+    for (u32 u = 0; u < units;) {
         Block *b = block_at(u);
         u32 n = b->units;
         if (b->state == MARKED) { b->state = USED; last = 0; }
@@ -133,14 +141,19 @@ static void *take(u32 need) {
 void *py_alloc(i64 n, const char *file, int line) {
     if (!ready) {
         for (u64 i = 0; i < sizeof starts; i++) starts[i] = 0;
+#if defined(__x86_64__) || defined(__i386__)
+        u64 bytes = HEAP;
+        heap = hw_heap(&bytes);
+        units = bytes / GRAIN;
+#endif
         free_list = block_at(0);
-        free_list->units = UNITS;
+        free_list->units = units;
         free_list->state = FREE;
         free_list->next = 0;
         set_start(0);
         ready = 1;
     }
-    if (n >= 0 && n < HEAP - GRAIN) {
+    if (n >= 0 && n < (i64)units * GRAIN - GRAIN) {
         u32 need = (u32)((n + GRAIN - 1) / GRAIN) + 1;
         if (need < 2) need = 2;
         void *p = take(need);

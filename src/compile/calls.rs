@@ -1,6 +1,37 @@
 //! Calling functions, methods, classes and lambdas.
 
 use super::*;
+use rustpython_parser::text_size::TextRange;
+
+/// A place in the source, for errors about a value computed earlier.
+#[derive(Clone, Copy)]
+pub(super) struct At(TextRange);
+
+impl Ranged for At {
+    fn range(&self) -> TextRange {
+        self.0
+    }
+}
+
+/// What a call gives: values by position, then a list of however many more, and
+/// values by name (a dict after `**` has none).
+pub(super) struct Given {
+    pos: Vec<(Val, At)>,
+    tail: Option<Val>,
+    named: Vec<(Option<String>, Val, At)>,
+}
+
+/// What the called function takes.
+struct Takes {
+    who: String,
+    /// Empty when they are not known.
+    names: Vec<String>,
+    types: Vec<Ty>,
+    defaults: Vec<Option<String>>,
+    /// The types of the `*args` list and the `**kwargs` dict.
+    star: Option<Ty>,
+    kw: Option<Ty>,
+}
 
 impl<'a> Compiler<'a> {
     // ----- calls -----
@@ -31,53 +62,239 @@ impl<'a> Compiler<'a> {
         Ok(self.value(b, ret, call))
     }
 
-    /// The C arguments for a call, in parameter order: positional, keyword, then defaults.
+    /// The C arguments for a call, in parameter order.
     pub(super) fn arguments(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, cname: &str, shown: &str, skip: usize) -> Result<Vec<String>> {
         let f = self.funcs[cname].clone();
-        let params = &f.params[skip..f.params.len() - f.star as usize];
-        if c.args.len() > params.len() && !f.star {
-            return Err(self.err(b.m, e, "TypeError", format!("{shown}() takes {} arguments but {} were given", params.len(), c.args.len())));
-        }
-        let mut given: Vec<Option<String>> = vec![None; params.len()];
-        for (i, node) in c.args.iter().take(params.len()).enumerate() {
-            let v = self.raw(b, node)?;
-            given[i] = Some(self.coerce(b, node, v, params[i].1)?.c);
-        }
-        let mut rest = None;
-        if f.star {
-            let (_, ty) = f.params[f.params.len() - 1];
-            let K::List(elem) = self.t.kind(ty) else { unreachable!() };
-            let place = self.place(b.m, e);
-            let list = self.value(b, ty, format!("py_list({place})"));
-            for node in c.args.iter().skip(params.len()) {
-                let v = self.raw(b, node)?;
-                let v = self.coerce(b, node, v, elem)?;
-                let slot = self.slot(&v);
-                b.line(format!("py_append({}, {slot}, {place});", list.c));
-            }
-            rest = Some(list.c);
-        }
-        for k in &c.keywords {
-            let name = k.arg.as_ref().map(|a| a.to_string()).unwrap_or_default();
-            let Some(i) = params.iter().position(|p| p.0 == name) else {
-                return Err(self.err(b.m, e, "TypeError", format!("{shown}() has no parameter `{name}`")));
-            };
-            if given[i].is_some() {
-                return Err(self.err(b.m, e, "TypeError", format!("{shown}() got `{name}` twice")));
-            }
-            let v = self.raw(b, &k.value)?;
-            given[i] = Some(self.coerce(b, &k.value, v, params[i].1)?.c);
-        }
+        let end = f.params.len() - f.star as usize - f.kw as usize;
+        let params = &f.params[skip..end];
         let first_default = params.len().saturating_sub(f.defaults.len());
+        let takes = Takes {
+            who: format!("{shown}()"),
+            names: params.iter().map(|p| p.0.clone()).collect(),
+            types: params.iter().map(|p| p.1).collect(),
+            defaults: (0..params.len()).map(|i| (i >= first_default).then(|| f.defaults[i + f.defaults.len() - params.len()].0.clone())).collect(),
+            star: f.star.then(|| f.params[end].1),
+            kw: f.kw.then(|| f.params[f.params.len() - 1].1),
+        };
+        let given = self.given(b, &c.args, &c.keywords)?;
+        self.bind_arguments(b, e, takes, given)
+    }
+
+    /// Computes what a call gives, in the order it is written. Items of a tuple
+    /// after `*` are known here; from a list on, their number is not.
+    pub(super) fn given<'e>(&mut self, b: &mut Body, args: &'e [Expr], keywords: &'e [ast::Keyword]) -> Result<Given> {
+        let mut out = Given { pos: Vec::new(), tail: None, named: Vec::new() };
+        for node in args {
+            let at = At(node.range());
+            let Expr::Starred(star) = node else {
+                let v = self.raw(b, node)?;
+                match &out.tail {
+                    None => out.pos.push((v, at)),
+                    Some(tail) => {
+                        let (to, elem) = (tail.c.clone(), self.item_type(tail.ty));
+                        self.push(b, &at, &at, &to, v, elem, false)?;
+                    }
+                }
+                continue;
+            };
+            let v = self.expr(b, &star.value)?;
+            if let (K::Tuple(t), None) = (self.kind(b, node, v.ty)?, &out.tail) {
+                for (n, ty) in self.t.tuples[t].clone().into_iter().enumerate() {
+                    let raw = self.unslot(&format!("({})->items[{n}]", v.c), ty);
+                    out.pos.push((self.value(b, ty, raw), at));
+                }
+                continue;
+            }
+            let (to, elem) = match &out.tail {
+                Some(tail) => (tail.c.clone(), self.item_type(tail.ty)),
+                None => {
+                    let key = self.scoped(b, node, "tail");
+                    let (list, elem) = self.new_list(b, node, key, false);
+                    out.tail = Some(list.clone());
+                    (list.c, elem)
+                }
+            };
+            let i = b.temp();
+            let item = self.over(b, &star.value, v, &i)?;
+            self.push(b, node, node, &to, item, elem, false)?;
+            b.line("}".into());
+        }
+        for k in keywords {
+            let name = k.arg.as_ref().map(|a| a.to_string());
+            let v = match name {
+                Some(_) => self.raw(b, &k.value)?,
+                None => self.expr(b, &k.value)?,
+            };
+            out.named.push((name, v, At(k.value.range())));
+        }
+        Ok(out)
+    }
+
+    fn item_type(&self, list: Ty) -> Ty {
+        let K::List(elem) = self.t.kind(list) else { unreachable!() };
+        elem
+    }
+
+    /// Matches what a call gives to what the function takes.
+    fn bind_arguments(&mut self, b: &mut Body, node: &impl Ranged, takes: Takes, given: Given) -> Result<Vec<String>> {
+        let (m, n) = (b.m, takes.types.len());
+        let place = self.place(m, node);
+        let who = takes.who;
+        let count = given.pos.len();
+        if count > n && takes.star.is_none() {
+            return Err(self.err(m, node, "TypeError", format!("{who} takes {n} arguments but {count} were given")));
+        }
+        let star = match takes.star {
+            Some(ty) => Some((self.value(b, ty, format!("py_list({place})")).c, self.item_type(ty))),
+            None => None,
+        };
+        let mut set: Vec<Option<String>> = vec![None; n];
+        for (i, (v, at)) in given.pos.into_iter().enumerate() {
+            if i < n {
+                set[i] = Some(self.coerce(b, &at, v, takes.types[i])?.c);
+            } else if let Some((list, elem)) = &star {
+                self.push(b, &at, &at, list, v, *elem, false)?;
+            }
+        }
+        let kw = match takes.kw {
+            Some(ty) => {
+                let K::Dict(_, value) = self.t.kind(ty) else { unreachable!() };
+                Some((self.value(b, ty, format!("py_dict({place})")).c, ty, value))
+            }
+            None => None,
+        };
+        let key_desc = self.desc(STR);
+        let mut spread = Vec::new();
+        for (name, v, at) in given.named {
+            let Some(name) = name else {
+                spread.push((v, at));
+                continue;
+            };
+            match (takes.names.iter().position(|p| *p == name), &kw) {
+                (Some(i), _) if set[i].is_some() => return Err(self.err(m, node, "TypeError", format!("{who} got `{name}` twice"))),
+                (Some(i), _) => set[i] = Some(self.coerce(b, &at, v, takes.types[i])?.c),
+                (None, Some((dict, _, value))) => {
+                    let (dict, value) = (dict.clone(), *value);
+                    let v = self.coerce(b, &at, v, value)?;
+                    let key = self.string(b, &at, &name)?;
+                    let (key, slot) = (self.slot(&key), self.slot(&v));
+                    b.line(format!("py_dict_set({dict}, {key}, {slot}, &{key_desc}, {place});"));
+                }
+                (None, None) => return Err(self.err(m, node, "TypeError", format!("{who} has no parameter `{name}`"))),
+            }
+        }
+
+        // What a list or `**` gives is only known when the program runs.
+        let dynamic = given.tail.is_some() || !spread.is_empty();
+        let mut open = Vec::new();
+        if dynamic {
+            for i in 0..n {
+                if set[i].is_none() {
+                    let (tmp, have) = (b.temp(), b.temp());
+                    b.line(format!("{} {tmp} = 0; _Bool {have} = 0;", self.t.c(takes.types[i])));
+                    open.push((i, tmp, have));
+                }
+            }
+        }
+        if let Some(tail) = &given.tail {
+            let elem = self.item_type(tail.ty);
+            let mut used = 0;
+            for (i, tmp, have) in &open {
+                // Only the positions straight after the ones given can be filled.
+                if *i != count.min(n) + used {
+                    break;
+                }
+                b.line(format!("if (({})->len > {used}) {{", tail.c));
+                let raw = self.unslot(&format!("({})->items[{used}]", tail.c), elem);
+                let item = self.value(b, elem, raw);
+                let item = self.coerce(b, node, item, takes.types[*i])?;
+                b.line(format!("{tmp} = {}; {have} = 1; }}", item.c));
+                used += 1;
+            }
+            match &star {
+                Some((list, want)) => {
+                    let (list, want, i) = (list.clone(), *want, b.temp());
+                    b.line(format!("for (i64 {i} = {used}; {i} < ({})->len; {i}++) {{", tail.c));
+                    let raw = self.unslot(&format!("({})->items[{i}]", tail.c), elem);
+                    let item = self.value(b, elem, raw);
+                    self.push(b, node, node, &list, item, want, false)?;
+                    b.line("}".into());
+                }
+                None => b.line(format!("if (({})->len > {used}) py_fail(\"TypeError\", \"too many arguments for {who}\", {place});", tail.c)),
+            }
+        }
+        for (dict, at) in spread {
+            let K::Dict(k, value) = self.kind(b, &at, dict.ty)? else {
+                if !self.strict {
+                    continue;
+                }
+                return Err(self.err(m, &at, "TypeError", "`**` needs a dict"));
+            };
+            self.unify(m, &at, STR, k)?;
+            let wrong = format!("py_fail(\"TypeError\", \"{who} got an argument it does not take\", {place});");
+            // Entries that name no parameter go to `**kwargs`.
+            let rest = kw.as_ref().map(|(dict, ty, _)| (dict.clone(), *ty));
+            if let Some((into, ty)) = &rest {
+                self.unify(m, &at, *ty, dict.ty)?;
+                let i = b.temp();
+                b.line(format!("for (i64 {i} = 0; {i} < ({0})->keys.len; {i}++) py_dict_set({into}, ({0})->keys.items[{i}], ({0})->vals.items[{i}], &{key_desc}, {place});", dict.c));
+            }
+            // No keyword was ever passed this way, so the dict is always empty.
+            if self.t.kind(value) == K::Var && rest.is_none() {
+                b.line(format!("if (({})->keys.len) {wrong}", dict.c));
+                continue;
+            }
+            if self.t.kind(value) == K::Var {
+                continue;
+            }
+            let used = self.value(b, INT, "0".into()).c;
+            if let Some((into, _)) = &rest {
+                // A parameter given already must not be given again.
+                for (i, name) in takes.names.iter().enumerate() {
+                    let key = self.string(b, &at, name)?;
+                    let key = self.slot(&key);
+                    if open.iter().all(|o| o.0 != i) {
+                        b.line(format!("if (py_dict_has({}, {key}, &{key_desc})) py_fail(\"TypeError\", \"{who} got `{name}` twice\", {place});", dict.c));
+                    } else {
+                        b.line(format!("if (py_dict_has({into}, {key}, &{key_desc})) py_dict_pop({into}, {key}, &{key_desc}, {place});"));
+                    }
+                }
+            }
+            for (i, tmp, have) in &open {
+                let Some(name) = takes.names.get(*i) else { continue };
+                let key = self.string(b, &at, name)?;
+                let key = self.slot(&key);
+                b.line(format!("if (py_dict_has({}, {key}, &{key_desc})) {{", dict.c));
+                b.line(format!("if ({have}) py_fail(\"TypeError\", \"{who} got `{name}` twice\", {place});"));
+                let raw = self.unslot(&format!("py_dict_get_or({}, {key}, 0, &{key_desc})", dict.c), value);
+                let item = self.value(b, value, raw);
+                let item = self.coerce(b, &at, item, takes.types[*i])?;
+                b.line(format!("{tmp} = {}; {have} = 1; {used}++; }}", item.c));
+            }
+            if rest.is_none() {
+                b.line(format!("if ({used} != ({})->keys.len) {wrong}", dict.c));
+            }
+        }
+        for (i, tmp, have) in open {
+            match &takes.defaults[i] {
+                Some(d) => b.line(format!("if (!{have}) {tmp} = {d};")),
+                None => b.line(format!("if (!{have}) py_fail(\"TypeError\", \"{who} is missing an argument\", {place});")),
+            }
+            set[i] = Some(tmp);
+        }
+
         let mut list = Vec::new();
-        for (i, v) in given.into_iter().enumerate() {
-            list.push(match v {
+        for (i, v) in set.into_iter().enumerate() {
+            list.push(match v.or_else(|| takes.defaults[i].clone()) {
                 Some(v) => v,
-                None if i >= first_default => f.defaults[i + f.defaults.len() - params.len()].0.clone(),
-                None => return Err(self.err(b.m, e, "TypeError", format!("{shown}() is missing the argument `{}`", params[i].0))),
+                None => {
+                    let which = takes.names.get(i).map_or(String::new(), |name| format!(" `{name}`"));
+                    return Err(self.err(m, node, "TypeError", format!("{who} is missing the argument{which}")));
+                }
             });
         }
-        list.extend(rest);
+        list.extend(star.map(|s| s.0));
+        list.extend(kw.map(|k| k.0));
         Ok(list)
     }
 
@@ -99,6 +316,52 @@ impl<'a> Compiler<'a> {
             }
         }
         self.choose(b, e, c, name, obj, base, others)
+    }
+
+    /// Calls a special method such as `__add__` on an object, if its class has it.
+    pub(super) fn special(&mut self, b: &mut Body, node: &impl Ranged, obj: &Val, name: &str, args: &[Val]) -> Result<Option<Val>> {
+        let K::Class(class) = self.t.kind(obj.ty) else { return Ok(None) };
+        let Some(base) = self.find_method(class, name) else { return Ok(None) };
+        let place = self.place(b.m, node);
+        b.line(format!("(void)py_obj({}, \"'NoneType' object has no method '{name}'\", {place});", obj.c));
+        let mut others: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for k in 0..self.classes.len() {
+            if self.t.is_sub(k, class) {
+                if let Some(used) = self.find_method(k, name).filter(|m| *m != base) {
+                    others.entry(used).or_default().push(k);
+                }
+            }
+        }
+        let ret = self.funcs[&base].ret;
+        let result = b.temp();
+        b.line(format!("{} {result};", self.t.c(ret)));
+        let mut impls: Vec<(String, Vec<usize>)> = others.into_iter().collect();
+        impls.push((base, Vec::new()));
+        for (cname, classes) in impls {
+            let mut tests = Vec::new();
+            for k in classes {
+                let ty = self.class_type(k);
+                let d = self.desc(ty);
+                tests.push(format!("({})->desc == &{d}", obj.c));
+            }
+            b.line(if tests.is_empty() { "{".into() } else { format!("if ({}) {{", tests.join(" || ")) });
+            let f = self.funcs[&cname].clone();
+            if f.params.len() != args.len() + 1 {
+                return Err(self.err(b.m, node, "TypeError", format!("`{name}` must take {} argument(s) after self", args.len())));
+            }
+            let mut all = vec![format!("(struct C{} *){}", self.method_class[&cname], obj.c)];
+            for (a, p) in args.iter().zip(&f.params[1..]) {
+                all.push(self.coerce(b, node, a.clone(), p.1)?.c);
+            }
+            b.line(format!("{result} = {cname}({});", all.join(", ")));
+            b.line(if tests.is_empty() { "}".into() } else { "} else".into() });
+        }
+        Ok(Some(val(result, ret)))
+    }
+
+    /// Whether the class, or one derived from it, has one of these methods.
+    pub(super) fn has_method(&self, class: usize, names: &[&str]) -> bool {
+        (0..self.classes.len()).any(|k| self.t.is_sub(k, class) && names.iter().any(|n| self.find_method(k, n).is_some()))
     }
 
     /// `super().name()`: the next definition after this class, which for a class
@@ -160,7 +423,7 @@ impl<'a> Compiler<'a> {
         let args = self.arguments(b, e, c, cname, name, 1)?;
         let mut all = vec![format!("(struct C{} *){}", self.method_class[cname], obj.c)];
         all.extend(args);
-        b.line(format!("{result} = {cname}({});", all.join(", ")));
+        b.line(format!("{result} = (__typeof__({result})){cname}({});", all.join(", ")));
         Ok(())
     }
 
@@ -198,6 +461,11 @@ impl<'a> Compiler<'a> {
         }
         let place = "\"?\", 0";
         if let K::Func(id) = self.t.kind(ty) {
+            let plain = f.params.len() - f.star as usize - f.kw as usize;
+            self.t.name_params(id, f.params[..plain].iter().map(|p| p.0.clone()).collect());
+            if f.star || f.kw {
+                self.t.rest.insert(id, (f.star, f.kw));
+            }
             if !self.t.optional_set.contains(&id) {
                 self.t.optional_set.insert(id);
                 self.t.optional[id] = f.defaults.len();
@@ -260,6 +528,9 @@ impl<'a> Compiler<'a> {
         let types: Vec<Ty> = (0..params.len()).map(|i| self.t.var(format!("{key}p{i}"))).collect();
         let ret = self.t.var(format!("{key}r"));
         let ty = self.t.func(key.clone(), types.clone(), ret);
+        if let K::Func(id) = self.t.kind(ty) {
+            self.t.name_params(id, params.clone());
+        }
         let place = self.place(m, e);
         let defaults = self.bound_defaults(b, a, &types, ty)?;
 
@@ -326,36 +597,61 @@ impl<'a> Compiler<'a> {
 
     /// Calls a function value with arguments already computed.
     pub(super) fn apply(&mut self, b: &mut Body, node: &impl Ranged, f: &Val, args: Vec<Val>) -> Result<Val> {
+        let at = At(node.range());
+        let given = Given { pos: args.into_iter().map(|v| (v, at)).collect(), tail: None, named: Vec::new() };
+        self.apply_given(b, node, f, given)
+    }
+
+    /// Calls a function value with what a call gives it.
+    pub(super) fn apply_given(&mut self, b: &mut Body, node: &impl Ranged, f: &Val, given: Given) -> Result<Val> {
         let m = b.m;
+        let plain = given.tail.is_none() && given.named.is_empty();
         let id = match self.kind(b, node, f.ty)? {
             K::Func(id) => id,
             K::Var => {
+                // Only a call by position says what a function has to be.
+                if !plain {
+                    if !self.strict {
+                        return Ok(self.later(b, node));
+                    }
+                    return Err(self.err(m, node, "TypeError", "what this calls is not known"));
+                }
                 let key = self.scoped(b, node, "apply");
-                let types: Vec<Ty> = (0..args.len()).map(|i| self.t.var(format!("{key}{i}"))).collect();
+                let types: Vec<Ty> = (0..given.pos.len()).map(|i| self.t.var(format!("{key}{i}"))).collect();
                 let ret = self.t.var(format!("{key}r"));
                 let ty = self.t.func(key, types, ret);
+                if let K::Func(id) = self.t.kind(ty) {
+                    self.t.guesses.insert(id);
+                }
                 self.unify(m, node, f.ty, ty)?;
                 let K::Func(id) = self.t.kind(f.ty) else { unreachable!() };
                 id
             }
             _ => return Err(self.err(m, node, "TypeError", format!("{} cannot be called", self.t.name(f.ty)))),
         };
+        let id = self.t.real(id);
         let (types, ret) = self.t.funcs[id].clone();
         let optional = self.t.optional[id];
-        if args.len() > types.len() || args.len() + optional < types.len() {
-            return Err(self.err(m, node, "TypeError", format!("this function takes {} arguments but {} were given", types.len(), args.len())));
-        }
-        let mut list = vec![f.c.clone()];
+        let (star, kw) = self.t.rest.get(&id).copied().unwrap_or((false, false));
+        let fixed = types.len() - star as usize - kw as usize;
+        let cap = |me: &Self, i: usize| me.unslot(&format!("({})->cap[{}]", f.c, fixed - 1 - i), types[i]);
+        let takes = Takes {
+            who: "this function".into(),
+            names: self.t.names.get(&id).cloned().flatten().unwrap_or_default(),
+            types: types[..fixed].to_vec(),
+            defaults: (0..fixed).map(|i| (i + optional >= fixed).then(|| cap(self, i))).collect(),
+            star: star.then(|| types[fixed]),
+            kw: kw.then(|| types[types.len() - 1]),
+        };
+        let bound = match self.bind_arguments(b, node, takes, given) {
+            // What the function is may not be known yet.
+            Err(_) if !self.strict => return Ok(self.later(b, node)),
+            bound => bound?,
+        };
         let mut sig = vec!["Closure *".to_string()];
-        let given = args.len();
-        for (v, want) in args.into_iter().zip(&types) {
-            list.push(self.coerce(b, node, v, *want)?.c);
-            sig.push(self.t.c(*want));
-        }
-        for i in given..types.len() {
-            list.push(self.unslot(&format!("({})->cap[{}]", f.c, types.len() - 1 - i), types[i]));
-            sig.push(self.t.c(types[i]));
-        }
+        sig.extend(types.iter().map(|t| self.t.c(*t)));
+        let mut list = vec![f.c.clone()];
+        list.extend(bound);
         let call = format!("(({} (*)({}))({})->fn)({})", self.t.c(ret), sig.join(", "), f.c, list.join(", "));
         if self.t.kind(ret) == K::None {
             b.line(format!("(void){call};"));

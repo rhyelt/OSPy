@@ -15,14 +15,19 @@ pub enum K {
     File,
     List(Ty),
     Dict(Ty, Ty),
+    /// `keys()`, `values()` or `items()` of a dict, as `VIEWS` numbers them.
+    View(Ty, Ty, u8),
     Class(usize),
     Tuple(usize),
     Set(Ty),
     Func(usize),
-    Gen(Ty),
+    /// A generator: what it yields, is sent and returns.
+    Gen(Ty, Ty, Ty),
     /// A value of the inner type, or `None`.
     Opt(Ty),
 }
+
+pub const VIEWS: [&str; 3] = ["keys", "values", "items"];
 
 pub const INT: Ty = 0;
 pub const FLOAT: Ty = 1;
@@ -46,6 +51,17 @@ pub struct Types {
     pub optional: Vec<usize>,
     /// The function types whose count has been given.
     pub optional_set: HashSet<usize>,
+    /// Function types with `*args` or `**kwargs` (which they have), and for a type
+    /// only known from how it is called, the one of those it turned out to be.
+    pub rest: HashMap<usize, (bool, bool)>,
+    pub alias: HashMap<usize, usize>,
+    /// Parameter names of function types, for keyword arguments; None where
+    /// functions with different names share a type.
+    pub names: HashMap<usize, Option<Vec<String>>>,
+    /// The types of `*args` lists.
+    pub starred: HashSet<Ty>,
+    /// Function types made up to fit a call, before the function was known.
+    pub guesses: HashSet<usize>,
     /// Class types that were worked out from values, and may still move to a base class.
     soft: HashSet<Ty>,
     /// Bumped whenever something new is learned.
@@ -55,7 +71,7 @@ pub struct Types {
 impl Types {
     pub fn new() -> Types {
         let base = [K::Int, K::Float, K::Bool, K::Str, K::None, K::File];
-        Types { nodes: base.into_iter().enumerate().collect(), keyed: HashMap::new(), class_names: Vec::new(), class_mro: Vec::new(), tuples: Vec::new(), funcs: Vec::new(), optional: Vec::new(), optional_set: HashSet::new(), soft: HashSet::new(), changes: 0 }
+        Types { nodes: base.into_iter().enumerate().collect(), keyed: HashMap::new(), class_names: Vec::new(), class_mro: Vec::new(), tuples: Vec::new(), funcs: Vec::new(), optional: Vec::new(), optional_set: HashSet::new(), rest: HashMap::new(), alias: HashMap::new(), names: HashMap::new(), starred: HashSet::new(), guesses: HashSet::new(), soft: HashSet::new(), changes: 0 }
     }
     pub fn add(&mut self, k: K) -> Ty {
         let id = self.nodes.len();
@@ -116,8 +132,9 @@ impl Types {
     }
     fn parts(&self, t: Ty) -> Vec<Ty> {
         match self.nodes[t].1 {
-            K::List(e) | K::Set(e) | K::Gen(e) | K::Opt(e) => vec![e],
-            K::Dict(k, v) => vec![k, v],
+            K::List(e) | K::Set(e) | K::Opt(e) => vec![e],
+            K::Gen(y, s, r) => vec![y, s, r],
+            K::Dict(k, v) | K::View(k, v, _) => vec![k, v],
             K::Tuple(i) => self.tuples[i].clone(),
             K::Func(i) => self.funcs[i].0.iter().copied().chain([self.funcs[i].1]).collect(),
             _ => Vec::new(),
@@ -182,18 +199,79 @@ impl Types {
             }
             (_, K::Opt(_)) => self.unify(slot_b, slot_a),
             (K::List(x), K::List(y)) => self.unify(x, y),
-            (K::Set(x), K::Set(y)) | (K::Gen(x), K::Gen(y)) => self.unify(x, y),
+            (K::Set(x), K::Set(y)) => self.unify(x, y),
+            (K::Gen(y1, s1, r1), K::Gen(y2, s2, r2)) => self.unify(y1, y2) && self.unify(s1, s2) && self.unify(r1, r2),
             (K::Dict(k1, v1), K::Dict(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
+            (K::View(k1, v1, x), K::View(k2, v2, y)) => x == y && self.unify(k1, k2) && self.unify(v1, v2),
             (K::Tuple(_), K::Tuple(_)) | (K::Func(_), K::Func(_)) => {
                 if let (K::Func(i), K::Func(j)) = (self.nodes[a].1, self.nodes[b].1) {
+                    self.share_names(i, j);
+                    let (x, y) = (self.real(i), self.real(j));
+                    match (self.rest.contains_key(&x), self.rest.contains_key(&y)) {
+                        (true, true) if x != y => return self.rest[&x] == self.rest[&y] && self.same_parts(a, b),
+                        // Already known: what the call gave is checked again.
+                        (true, true) if i != x => return self.adopt(i, x),
+                        (true, true) if j != x => return self.adopt(j, x),
+                        (true, false) => return self.adopt(j, x),
+                        (false, true) => return self.adopt(i, y),
+                        _ => {}
+                    }
                     let least = self.optional[i].min(self.optional[j]);
                     (self.optional[i], self.optional[j]) = (least, least);
                 }
-                let (x, y) = (self.parts(a), self.parts(b));
-                x.len() == y.len() && x.into_iter().zip(y).all(|(x, y)| self.unify(x, y))
+                self.same_parts(a, b)
             }
             (x, y) => x == y,
         }
+    }
+    fn same_parts(&mut self, a: Ty, b: Ty) -> bool {
+        let (x, y) = (self.parts(a), self.parts(b));
+        x.len() == y.len() && x.into_iter().zip(y).all(|(x, y)| self.unify(x, y))
+    }
+    pub fn name_params(&mut self, id: usize, names: Vec<String>) {
+        if !self.names.contains_key(&id) {
+            self.names.insert(id, Some(names));
+            self.changes += 1;
+        }
+    }
+    fn share_names(&mut self, i: usize, j: usize) {
+        let both = match (self.names.get(&i), self.names.get(&j)) {
+            (None, None) => return,
+            (Some(x), None) | (None, Some(x)) => x.clone(),
+            (Some(x), Some(y)) => (x == y).then(|| x.clone()).flatten(),
+        };
+        for id in [i, j] {
+            if self.names.get(&id) != Some(&both) {
+                self.names.insert(id, both.clone());
+                self.changes += 1;
+            }
+        }
+    }
+    /// The function type `id` stands for.
+    pub fn real(&self, id: usize) -> usize {
+        self.alias.get(&id).copied().unwrap_or(id)
+    }
+    /// The type guessed from a call turns out to be `real`, which takes any
+    /// number of arguments: what the call gave has to fit it.
+    fn adopt(&mut self, guess: usize, real: usize) -> bool {
+        if !self.guesses.contains(&guess) {
+            return false;
+        }
+        if self.alias.insert(guess, real) != Some(real) {
+            self.changes += 1;
+        }
+        let (given, back) = self.funcs[guess].clone();
+        let (takes, gives) = self.funcs[real].clone();
+        let (star, kw) = self.rest[&real];
+        let fixed = takes.len() - star as usize - kw as usize;
+        let extra = match (star, takes.get(fixed).map(|t| self.kind(*t))) {
+            (true, Some(K::List(e))) => Some(e),
+            _ => None,
+        };
+        given.into_iter().enumerate().all(|(n, t)| {
+            let want = if n < fixed { Some(takes[n]) } else { extra };
+            want.is_some_and(|w| self.unify(t, w))
+        }) && self.unify(back, gives)
     }
     fn link(&mut self, var: Ty, to: Ty) -> bool {
         if self.contains(to, var, 0) {
@@ -215,10 +293,11 @@ impl Types {
             K::List(e) => format!("list[{}]", self.name(e)),
             K::Dict(k, v) => format!("dict[{}, {}]", self.name(k), self.name(v)),
             K::Class(c) => self.class_names[c].clone(),
+            K::View(_, _, w) => format!("dict_{}", VIEWS[w as usize]),
             K::Set(e) => format!("set[{}]", self.name(e)),
             K::Tuple(i) => format!("tuple[{}]", self.tuples[i].iter().map(|t| self.name(*t)).collect::<Vec<_>>().join(", ")),
             K::Func(_) => "function".into(),
-            K::Gen(_) => "generator".into(),
+            K::Gen(e, ..) => format!("generator[{}]", self.name(e)),
             K::Opt(e) => format!("Optional[{}]", self.name(e)),
         }
     }
@@ -230,15 +309,15 @@ impl Types {
             K::File => "File *".into(),
             K::List(_) | K::Set(_) | K::Tuple(_) => "List *".into(),
             K::Func(_) => "Closure *".into(),
-            K::Gen(_) => "Gen *".into(),
+            K::Gen(..) => "Gen *".into(),
             K::Opt(e) if matches!(self.kind(e), K::Int | K::Float | K::Bool | K::Var | K::None) => "u64 *".into(),
             K::Opt(e) => self.c(e),
-            K::Dict(..) => "Dict *".into(),
+            K::Dict(..) | K::View(..) => "Dict *".into(),
             K::Class(c) => format!("struct C{c} *"),
             _ => "i64".into(),
         }
     }
     pub fn is_pointer(&self, t: Ty) -> bool {
-        matches!(self.kind(t), K::Str | K::File | K::List(_) | K::Dict(..) | K::Class(_) | K::Set(_) | K::Tuple(_) | K::Func(_) | K::Gen(_) | K::Opt(_))
+        matches!(self.kind(t), K::Str | K::File | K::List(_) | K::Dict(..) | K::View(..) | K::Class(_) | K::Set(_) | K::Tuple(_) | K::Func(_) | K::Gen(..) | K::Opt(_))
     }
 }

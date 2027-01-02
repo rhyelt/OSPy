@@ -16,6 +16,8 @@ const Str *k_time_now(const char *file, int line) {
 }
 i64 k_time_time(const char *file, int line) { return hw_epoch(); }
 
+i64 k_time_ms(const char *file, int line) { return hw_us() / 1000; }
+
 static void wait_us(u64 us) {
     for (u64 end = hw_us() + us; hw_us() < end;)
         py_wait();

@@ -53,13 +53,13 @@ impl<'a> Compiler<'a> {
                 // Lists are read by position; a generator only gives what is asked of it.
                 let mut sources = Vec::new();
                 for (node, v) in c.args.iter().zip(values) {
-                    sources.push(if matches!(self.t.kind(v.ty), K::Gen(_)) { v } else { self.collect(b, node, v)? });
+                    sources.push(if matches!(self.t.kind(v.ty), K::Gen(..)) { v } else { self.collect(b, node, v)? });
                 }
                 b.line(format!("for (i64 {i} = 0;; {i}++) {{"));
                 let mut out = Vec::new();
                 for source in sources {
                     let (more, raw, e) = match self.t.kind(source.ty) {
-                        K::Gen(e) => (format!("py_next({}, {place})", source.c), format!("py_gen_value({})", source.c), e),
+                        K::Gen(e, ..) => (format!("py_next({}, {place})", source.c), format!("py_gen_value({})", source.c), e),
                         K::List(e) => (format!("{i} < ({})->len", source.c), format!("({})->items[{i}]", source.c), e),
                         _ => unreachable!(),
                     };
@@ -79,7 +79,8 @@ impl<'a> Compiler<'a> {
         if matches!(self.t.kind(v.ty), K::List(_)) {
             return Ok(v);
         }
-        let key = self.scoped(b, node, "collect");
+        // One place may collect values of several types.
+        let key = format!("{}_{}", self.scoped(b, node, "collect"), self.t.find(v.ty));
         let (list, elem) = self.new_list(b, node, key, false);
         let i = b.temp();
         let item = self.over(b, node, v, &i)?;
@@ -111,6 +112,16 @@ impl<'a> Compiler<'a> {
     pub(super) fn over(&mut self, b: &mut Body, node: &Expr, v: Val, i: &str) -> Result<Val> {
         let place = self.place(b.m, node);
         match self.kind(b, node, v.ty)? {
+            // An object is looped over through `__iter__`, then `__next__` until it stops.
+            K::Class(c) if self.has_method(c, &["__iter__"]) => {
+                let made = self.special(b, node, &v, "__iter__", &[])?.expect("has __iter__");
+                match self.kind(b, node, made.ty)? {
+                    K::Class(c) if self.has_method(c, &["__next__"]) => self.until_stop(b, node, made, i),
+                    K::Class(_) => Err(self.err(b.m, node, "TypeError", "`__iter__` must give something that can be looped over")),
+                    _ => self.over(b, node, made, i),
+                }
+            }
+            K::Class(c) if self.has_method(c, &["__next__"]) => self.until_stop(b, node, v, i),
             K::Str => {
                 b.line(format!("for (i64 {i} = 0; {i} < ({})->len; {i}++) {{", v.c));
                 Ok(self.value(b, STR, format!("py_index({}, {i}, {place})", v.c)))
@@ -131,7 +142,21 @@ impl<'a> Compiler<'a> {
                 let item = self.unslot(&format!("({})->keys.items[{i}]", v.c), k);
                 Ok(self.value(b, k, item))
             }
-            K::Gen(e) => {
+            K::View(k, x, which) => {
+                b.line(format!("for (i64 {i} = 0; {i} < ({})->keys.len; {i}++) {{", v.c));
+                if which < 2 {
+                    let (field, e) = if which == 0 { ("keys", k) } else { ("vals", x) };
+                    let item = self.unslot(&format!("({})->{field}.items[{i}]", v.c), e);
+                    return Ok(self.value(b, e, item));
+                }
+                let pair = self.t.tuple(format!("item{k},{x}"), vec![k, x]);
+                let t = self.value(b, pair, format!("py_list({place})"));
+                for field in ["keys", "vals"] {
+                    b.line(format!("py_append({}, ({})->{field}.items[{i}], {place});", t.c, v.c));
+                }
+                Ok(t)
+            }
+            K::Gen(e, ..) => {
                 b.line(format!("for (; py_next({}, {place});) {{", v.c));
                 let item = self.unslot(&format!("py_gen_value({})", v.c), e);
                 Ok(self.value(b, e, item))
@@ -246,12 +271,12 @@ impl<'a> Compiler<'a> {
                 b.line(format!("{slot} = {}; {flag} = 1;", v.c));
             }
             Expr::Attribute(a) => {
-                if let Some((slot, ty, own)) = self.class_attr(b, a) {
+                if let Some((slot, flag, _, ty, own)) = self.class_attr(b, a) {
                     if !own {
                         return Err(self.err(m, target, "TypeError", format!("`{}` belongs to a base class; set it there, or define it in this class too", a.attr)));
                     }
                     let v = self.coerce(b, target, v, ty)?;
-                    b.line(format!("{slot} = {};", v.c));
+                    b.line(format!("{slot} = {}; {flag} = 1;", v.c));
                     return Ok(());
                 }
                 let module = dotted(&a.value).and_then(|d| self.resolve_module(b, &d)).and_then(|f| self.module_index(&f));
@@ -264,6 +289,12 @@ impl<'a> Compiler<'a> {
                 let obj = self.expr(b, &a.value)?;
                 match self.kind(b, target, obj.ty)? {
                     K::Class(c) => {
+                        if self.has_method(c, &[&format!("__get_{}", a.attr)]) {
+                            if self.special(b, target, &obj, &format!("__set_{}", a.attr), std::slice::from_ref(&v))?.is_none() {
+                                return Err(self.err(m, target, "AttributeError", format!("the property `{}` has no setter", a.attr)));
+                            }
+                            return Ok(());
+                        }
                         let (slot, ty) = self.field(b, target, c, &obj.c, a.attr.as_str(), true)?;
                         let v = self.coerce(b, target, v, ty)?;
                         b.line(format!("{slot} = {};", v.c));
@@ -316,6 +347,7 @@ impl<'a> Compiler<'a> {
                         b.line(format!("py_dict_set({}, {key}, {slot}, &{d}, {place});", c.c));
                     }
                     K::Var => {}
+                    K::Class(k) if self.has_method(k, &["__setitem__"]) && self.special(b, target, &c, "__setitem__", &[i, v])?.is_some() => {}
                     _ => return Err(self.err(m, target, "TypeError", format!("{} does not support item assignment", self.t.name(c.ty)))),
                 }
             }
@@ -432,6 +464,10 @@ impl<'a> Compiler<'a> {
                         (self.value(b, e, raw), i)
                     }
                     K::Var => (self.later(b, target), i),
+                    K::Class(_) => match self.special(b, target, &c, "__getitem__", std::slice::from_ref(&i))? {
+                        Some(old) => (old, i),
+                        None => return Err(self.err(m, target, "TypeError", "this cannot be updated")),
+                    },
                     _ => return Err(self.err(m, target, "TypeError", "this cannot be updated")),
                 };
                 let right = self.expr(b, &a.value)?;
@@ -448,11 +484,14 @@ impl<'a> Compiler<'a> {
                         let (key, slot) = (self.slot(&i), self.slot(&new));
                         b.line(format!("py_dict_set({}, {key}, {slot}, &{d}, {place});", c.c));
                     }
+                    K::Class(_) => {
+                        self.special(b, target, &c, "__setitem__", &[i, new])?.ok_or_else(|| self.err(m, target, "TypeError", "this cannot be updated"))?;
+                    }
                     _ => {}
                 }
                 Ok(())
             }
-            Expr::Attribute(x) if dotted(&x.value).and_then(|d| self.resolve_module(b, &d)).is_none() && self.class_attr(b, x).is_none() => {
+            Expr::Attribute(x) if dotted(&x.value).and_then(|d| self.resolve_module(b, &d)).is_none() && self.class_attr(b, x).is_none() && !self.is_property(x.attr.as_str()) => {
                 let obj = self.expr(b, &x.value)?;
                 let K::Class(c) = self.kind(b, target, obj.ty)? else {
                     return match self.kind(b, target, obj.ty)? {
@@ -499,5 +538,37 @@ impl<'a> Compiler<'a> {
                 self.assign(b, target, new)
             }
         }
+    }
+
+    /// The loop over an object's `__next__`, which ends at StopIteration.
+    fn until_stop(&mut self, b: &mut Body, node: &Expr, v: Val, i: &str) -> Result<Val> {
+            let (h, done) = (format!("h{i}"), format!("done{i}"));
+            let mut stops: Vec<String> = self.errors.keys().cloned().filter(|name| {
+                let mut at = name.as_str();
+                while !at.is_empty() && at != "StopIteration" {
+                    at = self.errors.get(at).map_or("", |x| x.as_str());
+                }
+                !at.is_empty()
+            }).map(|name| c_string(&name)).collect();
+            stops.sort();
+            b.line("for (;;) {".into());
+            b.line(format!("_Bool {done} = 0; Handler {h}; py_push(&{h}); if (py_setjmp({h}.ctx) == 0) {{"));
+            let item = self.special(b, node, &v, "__next__", &[])?.expect("has __next__");
+            let kept = format!("n{i}");
+            let ty = self.t.c(item.ty);
+            b.line(format!("py_pop(); {kept}_set({});", item.c));
+            // The value has to outlive the block that watches for StopIteration.
+            let at = b.out.rfind(&format!("_Bool {done}")).expect("just written");
+            b.out.insert_str(at, &format!("{ty} {kept};\n"));
+            b.out = b.out.replace(&format!("{kept}_set({});", item.c), &format!("{kept} = {};", item.c));
+            b.line(format!("}} else {{ static const char *const s{i}[] = {{{}, 0}}; if (!py_exc_in(s{i})) py_throw(py_state.exc); {done} = 1; }}", stops.join(", ")));
+            b.line(format!("if ({done}) break;"));
+            Ok(val(kept, item.ty))
+    }
+
+    /// Some class has a property of this name.
+    fn is_property(&self, name: &str) -> bool {
+        let get = format!("__get_{name}");
+        self.classes.iter().any(|c| c.methods.contains_key(&get))
     }
 }

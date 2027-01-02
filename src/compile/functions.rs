@@ -1,12 +1,23 @@
 //! Whole functions: plain ones, nested ones and generators.
 
 use super::*;
+use super::decorators;
 
 impl<'a> Compiler<'a> {
     pub(super) fn function(&mut self, m: usize, cname: String, f: &ast::StmtFunctionDef) -> Result<String> {
         let sig = self.funcs[&cname].clone();
         let mut b = Body::new(m, Some(cname.clone()));
-        self.define(&mut b, f, &cname, &sig.params, sig.ret, false)
+        // Inside a classmethod, `cls` is the class.
+        let cls = f.args.args.first().and_then(|a| a.def.arg.strip_prefix(decorators::CLS)).zip(self.method_class.get(&cname).copied());
+        let hidden = cls.and_then(|(name, class)| self.names[m].insert(name.to_string(), Sym::Class(class)));
+        let code = self.define(&mut b, f, &cname, &sig.params, sig.ret, false);
+        if let Some((name, _)) = cls {
+            match hidden {
+                Some(was) => self.names[m].insert(name.to_string(), was),
+                None => self.names[m].remove(name),
+            };
+        }
+        code
     }
 
     /// One function's C code. A `closure` is handed its cells through `self`.
@@ -14,8 +25,8 @@ impl<'a> Compiler<'a> {
         let m = b.m;
         b.ret = ret;
         if yields(&f.body) {
-            let K::Gen(elem) = self.t.kind(ret) else { unreachable!() };
-            b.yields = Some(elem);
+            let K::Gen(elem, sent, back) = self.t.kind(ret) else { unreachable!() };
+            b.yields = Some((elem, sent, back));
         }
         b.local_names = local_names(&f.body);
         b.local_names.extend(b.captured.iter().cloned());
@@ -32,6 +43,12 @@ impl<'a> Compiler<'a> {
         self.stmts(b, &f.body)?;
         let mut gives_value = false;
         walk(&f.body, &mut |s| gives_value |= matches!(s, Stmt::Return(r) if r.value.as_deref().is_some_and(|v| !is_none(v))));
+        // One that only sometimes has a value to give back may give None.
+        if let Some((.., back)) = b.yields {
+            if !gives_value {
+                self.t.optional(back);
+            }
+        }
         if b.yields.is_none() && !gives_value && !matches!(self.t.kind(ret), K::Class(_)) && !self.t.unify(ret, NONE) {
             return Err(self.err(m, f, "TypeError", format!("`{}` never returns a value but its hint says it does", f.name)));
         }
@@ -68,7 +85,9 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn generator_type(&mut self, m: usize, f: &ast::StmtFunctionDef, ret: Ty, key: &str) -> Result<()> {
         let elem = self.t.var(format!("{key}.yield"));
-        let ty = self.t.keyed(format!("{key}.generator"), K::Gen(elem));
+        let sent = self.t.var(format!("{key}.sent"));
+        let back = self.t.var(format!("{key}.back"));
+        let ty = self.t.keyed(format!("{key}.generator"), K::Gen(elem, sent, back));
         self.unify(m, f, ret, ty)
     }
 
@@ -140,8 +159,8 @@ impl<'a> Compiler<'a> {
     pub(super) fn nested(&mut self, b: &mut Body, s: &Stmt, f: &ast::StmtFunctionDef) -> Result<()> {
         let m = b.m;
         let a = &f.args;
-        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.vararg.is_some() || a.kwarg.is_some() {
-            return Err(self.err(m, s, "SyntaxError", "a function inside a function may have only plain parameters and defaults"));
+        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() {
+            return Err(self.err(m, s, "SyntaxError", "only plain parameters, `*args` and `**kwargs` are supported"));
         }
         let key = self.scoped(b, s, "def");
         let mut params = Vec::new();
@@ -152,6 +171,23 @@ impl<'a> Compiler<'a> {
             };
             params.push((p.def.arg.to_string(), ty));
         }
+        let plain: Vec<String> = params.iter().map(|p| p.0.clone()).collect();
+        if let Some(p) = &a.vararg {
+            let elem = match &p.annotation {
+                Some(hint) => self.annotation(m, hint)?,
+                None => self.t.var(format!("{key}*")),
+            };
+            let list = self.t.keyed(format!("{key}.args"), K::List(elem));
+            self.t.starred.insert(list);
+            params.push((p.arg.to_string(), list));
+        }
+        if let Some(p) = &a.kwarg {
+            let value = match &p.annotation {
+                Some(hint) => self.annotation(m, hint)?,
+                None => self.t.var(format!("{key}**")),
+            };
+            params.push((p.arg.to_string(), self.t.keyed(format!("{key}.kwargs"), K::Dict(STR, value))));
+        }
         let ret = match &f.returns {
             Some(r) => self.annotation(m, r)?,
             None => self.t.var(format!("{key}r")),
@@ -160,6 +196,12 @@ impl<'a> Compiler<'a> {
             self.generator_type(m, f, ret, &key)?;
         }
         let ty = self.t.func(key.clone(), params.iter().map(|p| p.1).collect(), ret);
+        if let K::Func(id) = self.t.kind(ty) {
+            self.t.name_params(id, plain);
+            if a.vararg.is_some() || a.kwarg.is_some() {
+                self.t.rest.insert(id, (a.vararg.is_some(), a.kwarg.is_some()));
+            }
+        }
         let captured: Vec<String> = free_names(f).into_iter().filter(|n| b.cells.contains(n)).collect();
         let mut inner = Body::new(m, Some(key));
         for name in &captured {

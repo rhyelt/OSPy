@@ -82,11 +82,6 @@ pub fn settings(p: &Project, host: &str, bits: Option<u32>) -> Result<(String, b
     if !ARCHES.contains(&arch.as_str()) {
         return Err(Box::new(Error::plain("main.py", "ValueError", format!("your computer is {arch}, which is not supported; call kernel.cpu.arch()"))));
     }
-    if arch != "x86-64" && arch != "x86" {
-        if let Some(k) = p.kernel.iter().find(|k| matches!(k.as_str(), "sound" | "http")) {
-            return Err(Box::new(Error::plain("main.py", "ImportError", format!("`kernel.{k}` has drivers only for x86-64, not {arch}"))));
-        }
-    }
     // A program that imports `kernel.filesys` keeps its files on a FAT32 disk.
     Ok((arch, p.kernel.contains("filesys")))
 }

@@ -1,6 +1,7 @@
 //! Finds every class, function and hint before any code is written.
 
 use super::*;
+use super::decorators;
 
 impl<'a> Compiler<'a> {
     // ----- declarations -----
@@ -41,13 +42,22 @@ impl<'a> Compiler<'a> {
                 }
                 // What a generator function gives back: the first part is what it yields.
                 Some("Iterator" | "Iterable" | "Generator" | "typing.Iterator" | "typing.Iterable" | "typing.Generator") => {
-                    let first = match &*s.slice {
-                        Expr::Tuple(t) if !t.elts.is_empty() => &t.elts[0],
-                        other => other,
+                    let parts: Vec<&Expr> = match &*s.slice {
+                        Expr::Tuple(t) if !t.elts.is_empty() => t.elts.iter().collect(),
+                        other => vec![other],
                     };
-                    let elem = self.annotation(m, first)?;
+                    let elem = self.annotation(m, parts[0])?;
                     let key = self.key(m, e, "hint");
-                    Ok(self.t.keyed(key, K::Gen(elem)))
+                    // `Generator[yields, sent, returns]`; what is not said is worked out.
+                    let sent = match parts.get(1).filter(|x| !is_none(x)) {
+                        Some(x) => self.annotation(m, x)?,
+                        None => self.t.var(format!("{key}s")),
+                    };
+                    let back = match parts.get(2).filter(|x| !is_none(x)) {
+                        Some(x) => self.annotation(m, x)?,
+                        None => self.t.var(format!("{key}r")),
+                    };
+                    Ok(self.t.keyed(key, K::Gen(elem, sent, back)))
                 }
                 Some("set") => {
                     let elem = self.annotation(m, &s.slice)?;
@@ -113,10 +123,10 @@ impl<'a> Compiler<'a> {
 
     pub(super) fn signature(&mut self, m: usize, cname: &str, f: &ast::StmtFunctionDef, class: Option<usize>) -> Result<()> {
         if !f.decorator_list.is_empty() && class.is_some() {
-            return Err(self.err(m, f, "SyntaxError", "decorators on methods are not supported yet"));
+            return Err(self.err(m, f, "SyntaxError", "a special method cannot be decorated"));
         }
         let a = &f.args;
-        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() || a.kwarg.is_some() {
+        if !a.posonlyargs.is_empty() || !a.kwonlyargs.is_empty() {
             return Err(self.err(m, f, "SyntaxError", "only plain parameters are supported yet"));
         }
         let mut params = Vec::new();
@@ -139,7 +149,16 @@ impl<'a> Compiler<'a> {
                 Some(hint) => self.annotation(m, hint)?,
                 None => self.t.var(format!("{cname}.*")),
             };
-            params.push((p.arg.to_string(), self.t.keyed(format!("{cname}.args"), K::List(elem))));
+            let list = self.t.keyed(format!("{cname}.args"), K::List(elem));
+            self.t.starred.insert(list);
+            params.push((p.arg.to_string(), list));
+        }
+        if let Some(p) = &a.kwarg {
+            let value = match &p.annotation {
+                Some(hint) => self.annotation(m, hint)?,
+                None => self.t.var(format!("{cname}.**")),
+            };
+            params.push((p.arg.to_string(), self.t.keyed(format!("{cname}.kwargs"), K::Dict(STR, value))));
         }
         if class.is_some() && params.is_empty() {
             return Err(self.err(m, f, "TypeError", "a method needs a `self` parameter"));
@@ -151,7 +170,7 @@ impl<'a> Compiler<'a> {
         if yields(&f.body) {
             self.generator_type(m, f, ret, cname)?;
         }
-        if self.funcs.insert(cname.to_string(), Func { params, ret, defaults, star: a.vararg.is_some() }).is_some() {
+        if self.funcs.insert(cname.to_string(), Func { params, ret, defaults, star: a.vararg.is_some(), kw: a.kwarg.is_some() }).is_some() {
             return Err(self.err(m, f, "SyntaxError", format!("`{}` is defined twice", f.name)));
         }
         Ok(())
@@ -257,8 +276,8 @@ impl<'a> Compiler<'a> {
                     if let Stmt::FunctionDef(f) = s {
                         // Python would call these by itself; here nothing would, so say so.
                         let name = f.name.as_str();
-                        if name.starts_with("__") && name.ends_with("__") && !matches!(name, "__init__" | "__str__" | "__repr__") {
-                            return Err(module.err(s, "SyntaxError", format!("`{name}` is not supported: the only special methods are __init__, __str__ and __repr__")));
+                        if name.starts_with("__") && name.ends_with("__") && !SPECIAL.split(' ').any(|x| x == name) {
+                            return Err(module.err(s, "SyntaxError", format!("`{name}` is not supported; the special methods are {SPECIAL}")));
                         }
                         let cname = method(m, c.name.as_str(), f.name.as_str());
                         self.method_class.insert(cname.clone(), id);
@@ -267,10 +286,20 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // A decorated method was made a plain function; `super()` still works in it.
+        for (m, module) in self.p.modules.iter().enumerate() {
+            for f in module.body.iter().filter_map(|s| s.as_function_def_stmt()).filter(|f| f.name.starts_with("__bound_")) {
+                let class = f.args.args.first().and_then(|a| a.def.annotation.as_deref()).and_then(literal_str);
+                if let Some(Sym::Class(id)) = class.and_then(|c| self.names[m].get(c)) {
+                    self.method_class.insert(format!("f{m}_{}", f.name), *id);
+                }
+            }
+        }
         for id in 0..self.classes.len() {
             self.order(id, &mut Vec::new())?;
         }
         self.group_classes();
+        self.borrow_classmethods();
         self.class_vars()?;
         for (m, module) in self.p.modules.iter().enumerate() {
             for stmt in &module.body {
@@ -296,21 +325,81 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        for (id, m, _, f, cname) in self.borrowed.clone() {
+            self.signature(m, &cname, &f, Some(id))?;
+        }
+        self.special_types()?;
         // A method defined at several levels must take and give the same types.
         for id in 0..self.classes.len() {
             let names: BTreeSet<String> = self.classes[id].mro.iter().flat_map(|c| self.classes[*c].methods.keys().cloned()).collect();
             for name in names.iter().filter(|n| *n != "__init__") {
                 let found: Vec<String> = self.classes[id].mro.iter().filter_map(|c| self.classes[*c].methods.get(name)).cloned().collect();
+                // A classmethod is a copy for each class and may give that class back.
+                let copied = found.iter().all(|c| self.funcs[c].params.first().is_some_and(|p| p.0.starts_with(decorators::CLS)));
                 for pair in found.windows(2) {
                     let (mine, theirs) = (self.funcs[&pair[0]].clone(), self.funcs[&pair[1]].clone());
                     let same = mine.params.len() == theirs.params.len()
                         && mine.params.iter().zip(&theirs.params).skip(1).all(|(a, b)| self.t.unify(a.1, b.1))
-                        && self.t.unify(mine.ret, theirs.ret);
+                        && (copied || self.t.unify(mine.ret, theirs.ret));
                     if !same {
                         let class = &self.classes[id];
                         return Err(Box::new(Error::plain(&self.p.modules[class.module].file, "TypeError",
                             format!("`{}.{name}` overrides a method and must take and return the same types", class.name))));
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A class gets its own compiling of each classmethod it inherits, so that
+    /// `cls` is the class it was called on. It is compiled in the file that has
+    /// the method, where the method's names mean what they say.
+    fn borrow_classmethods(&mut self) {
+        for id in 0..self.classes.len() {
+            let mut names = HashSet::new();
+            for up in self.classes[id].mro.clone() {
+                for name in self.classes[up].methods.keys().cloned().collect::<Vec<_>>() {
+                    if !names.insert(name.clone()) || up == id {
+                        continue;
+                    }
+                    let (m, owner) = (self.classes[up].module, self.classes[up].name.clone());
+                    let found = self.p.modules[m].body.iter().filter_map(|s| s.as_class_def_stmt()).filter(|c| c.name.as_str() == owner)
+                        .flat_map(|c| &c.body).filter_map(|s| s.as_function_def_stmt())
+                        .find(|f| f.name.as_str() == name && f.args.args.first().is_some_and(|a| a.def.arg.starts_with(decorators::CLS)));
+                    let Some(f) = found.cloned() else { continue };
+                    let cname = method(self.classes[id].module, &self.classes[id].name, &name);
+                    self.method_class.insert(cname.clone(), id);
+                    self.classes[id].methods.insert(name, cname.clone());
+                    self.borrowed.push((id, m, owner, f, cname));
+                }
+            }
+        }
+    }
+
+    /// The runtime calls these through the class description, so their types are fixed.
+    fn special_types(&mut self) -> Result<()> {
+        for id in 0..self.classes.len() {
+            for (name, cname) in self.classes[id].methods.clone() {
+                let (params, ret) = match name.as_str() {
+                    "__eq__" | "__lt__" => (2, Some(BOOL)),
+                    "__contains__" => (2, Some(BOOL)),
+                    "__bool__" => (1, Some(BOOL)),
+                    "__len__" | "__hash__" => (1, Some(INT)),
+                    _ => continue,
+                };
+                let f = self.funcs[&cname].clone();
+                let mut fine = f.params.len() == params && ret.map_or(true, |r| self.t.unify(f.ret, r));
+                if fine && matches!(name.as_str(), "__eq__" | "__lt__") {
+                    // `other` is of the class that first has the method, the same all the way down.
+                    let root = self.classes[id].mro.iter().rev().find(|c| self.classes[**c].methods.contains_key(&name)).copied().unwrap_or(id);
+                    let ty = self.class_type(root);
+                    fine = self.t.unify(f.params[1].1, ty);
+                }
+                if !fine {
+                    let class = &self.classes[id];
+                    let file = &self.p.modules[class.module].file;
+                    return Err(Box::new(Error::plain(file, "TypeError", format!("`{}.{name}` does not take or return what Python's `{name}` does", class.name))));
                 }
             }
         }
@@ -362,12 +451,28 @@ impl<'a> Compiler<'a> {
                 Stmt::AnnAssign(a) => attrs(&a.target, out),
                 Stmt::AugAssign(a) => attrs(&a.target, out),
                 Stmt::FunctionDef(f) => stores(&f.body, out),
-                Stmt::ClassDef(c) => stores(&c.body, out),
+                Stmt::ClassDef(c) => {
+                    stores(&c.body, out);
+                    for s in &c.body {
+                        let Stmt::FunctionDef(f) = s else { continue };
+                        let Some(cls) = f.args.args.first().and_then(|a| a.def.arg.strip_prefix(decorators::CLS)) else { continue };
+                        let mut own = HashSet::new();
+                        stores(&f.body, &mut own);
+                        out.extend(own.iter().filter_map(|x| x.strip_prefix(cls)?.strip_prefix('.')).map(|x| format!("{}.{x}", c.name)));
+                    }
+                }
                 _ => {}
             });
         }
         for module in &self.p.modules {
             stores(&module.body, &mut set);
+        }
+        for (id, _, _, f, _) in &self.borrowed {
+            let Some(cls) = f.args.args.first().and_then(|a| a.def.arg.strip_prefix(decorators::CLS)) else { continue };
+            let mut own = HashSet::new();
+            stores(&f.body, &mut own);
+            let class = &self.classes[*id].name;
+            set.extend(own.iter().filter_map(|x| x.strip_prefix(cls)?.strip_prefix('.')).map(|x| format!("{class}.{x}")));
         }
         for (m, module) in self.p.modules.iter().enumerate() {
             for stmt in &module.body {
@@ -384,6 +489,28 @@ impl<'a> Compiler<'a> {
                     } else if matches!(s, Stmt::Assign(_)) {
                         return Err(module.err(s, "SyntaxError", "a class variable is `name = value`"));
                     }
+                }
+            }
+        }
+        // `Sub.name = ..` where only a base defines `name` gives `Sub` one of its
+        // own, which shows the base's until it is set.
+        for id in 0..self.classes.len() {
+            let class = self.classes[id].name.clone();
+            let mut names: Vec<&str> = set.iter().filter_map(|full| full.rsplit_once('.'))
+                .filter(|(on, _)| on.rsplit('.').next() == Some(class.as_str()))
+                .map(|(_, name)| name)
+                .collect();
+            names.sort();
+            for name in names {
+                if self.classes[id].vars.iter().any(|v| v.0 == name) {
+                    continue;
+                }
+                if let Some((_, ty, _)) = self.find_var(id, name) {
+                    let m = self.classes[id].module;
+                    let own = self.global(m, &format!("{class}__{name}")).2;
+                    self.t.unify(own, ty);
+                    self.classes[id].vars.push((name.to_string(), ty, false));
+                    self.inherited.insert((id, name.to_string()));
                 }
             }
         }
@@ -413,8 +540,23 @@ impl<'a> Compiler<'a> {
         self.classes[c].mro.iter().find_map(|&k| self.classes[k].vars.iter().find(|v| v.0 == name).map(|v| (k, v.1, v.2)))
     }
 
-    /// `ClassName.name`, when it names a class variable: its global and type.
-    pub(super) fn class_attr(&mut self, b: &Body, a: &ast::ExprAttribute) -> Option<(String, Ty, bool)> {
+    /// What class `k`'s variable `name` is now, where `k` is one that has it.
+    pub(super) fn var_value(&mut self, k: usize, name: &str) -> String {
+        let (m, class) = (self.classes[k].module, self.classes[k].name.clone());
+        let (slot, flag, _) = self.global(m, &format!("{class}__{name}"));
+        if !self.inherited.contains(&(k, name.to_string())) {
+            return slot;
+        }
+        let up = self.classes[k].mro[1..].iter().copied().find(|u| self.classes[*u].vars.iter().any(|v| v.0 == name));
+        match up {
+            Some(up) => format!("({flag} ? {slot} : {})", self.var_value(up, name)),
+            None => slot,
+        }
+    }
+
+    /// `ClassName.name`, when it names a class variable: what to store it in, the
+    /// flag that says it was, what it reads as, its type and whether it is this class's.
+    pub(super) fn class_attr(&mut self, b: &Body, a: &ast::ExprAttribute) -> Option<(String, String, String, Ty, bool)> {
         let class = dotted(&a.value)?;
         if b.local_names.contains(&class) {
             return None;
@@ -422,9 +564,10 @@ impl<'a> Compiler<'a> {
         let ty = self.named_type(b.m, &class)?;
         let K::Class(c) = self.t.kind(ty) else { return None };
         let (owner, ..) = self.find_var(c, a.attr.as_str())?;
+        let read = self.var_value(owner, a.attr.as_str());
         let (m, class) = (self.classes[owner].module, self.classes[owner].name.clone());
-        let (slot, _, ty) = self.global(m, &format!("{class}__{}", a.attr));
-        Some((slot, ty, owner == c))
+        let (slot, flag, ty) = self.global(m, &format!("{class}__{}", a.attr));
+        Some((slot, flag, read, ty, owner == c))
     }
 
     /// `obj.name` read: a class variable the object has not set itself is its class's.
@@ -441,8 +584,7 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             let Some((owner, ..)) = self.find_var(k, name) else { continue };
-            let (m, class) = (self.classes[owner].module, self.classes[owner].name.clone());
-            let global = self.global(m, &format!("{class}__{name}")).0;
+            let global = self.var_value(owner, name);
             if k == c || usual.is_none() {
                 usual = Some(global);
             } else {

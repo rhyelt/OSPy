@@ -157,6 +157,12 @@ time.now >s
 time.time >i
 time.sleep seconds:f
 time.sleep_ms ms:i
+time.ms >i
+net.connect host:s port:i timeout:f=10
+net.send data:s
+net.recv timeout:f=10 >s
+net.ready >b
+net.close
 sound.beep frequency:i ms:i
 sound.play path:s
 http.get url:s >s

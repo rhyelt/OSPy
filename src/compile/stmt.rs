@@ -51,31 +51,6 @@ impl<'a> Compiler<'a> {
         match s {
             Stmt::Pass(_) | Stmt::Global(_) | Stmt::Nonlocal(_) => {}
             Stmt::FunctionDef(f) => self.nested(b, s, f)?,
-            Stmt::Expr(e) if matches!(*e.value, Expr::Yield(_) | Expr::YieldFrom(_)) => {
-                let Some(elem) = b.yields else {
-                    return Err(self.err(m, s, "SyntaxError", "`yield` belongs inside a function"));
-                };
-                match &*e.value {
-                    Expr::Yield(y) => {
-                        let v = match &y.value {
-                            Some(x) => self.raw(b, x)?,
-                            None => val("0", NONE),
-                        };
-                        let v = self.coerce(b, s, v, elem)?;
-                        let slot = self.slot(&v);
-                        b.line(format!("py_yield(gen, {slot});"));
-                    }
-                    Expr::YieldFrom(y) => {
-                        let item = self.open_loop(b, &y.value)?;
-                        let [item] = <[Val; 1]>::try_from(item).map_err(|_| self.err(m, s, "SyntaxError", "`yield from` needs one value at a time"))?;
-                        let v = self.coerce(b, s, item, elem)?;
-                        let slot = self.slot(&v);
-                        b.line(format!("py_yield(gen, {slot});"));
-                        b.line("}".into());
-                    }
-                    _ => {}
-                }
-            }
             Stmt::Expr(e) => {
                 if !matches!(*e.value, Expr::Constant(_)) {
                     let v = self.raw(b, &e.value)?;
@@ -177,9 +152,12 @@ impl<'a> Compiler<'a> {
                     return Err(self.err(m, s, "SyntaxError", "`return` outside a function"));
                 };
                 let _ = func;
-                if b.yields.is_some() {
-                    if r.value.as_deref().is_some_and(|v| !is_none(v)) {
-                        return Err(self.err(m, s, "SyntaxError", "a generator cannot return a value yet"));
+                if let Some((.., back)) = b.yields {
+                    if let Some(value) = r.value.as_deref().filter(|v| !is_none(v)) {
+                        let v = self.raw(b, value)?;
+                        let v = self.coerce(b, value, v, back)?;
+                        let slot = self.slot(&v);
+                        b.line(format!("py_gen_return(gen, {slot});"));
                     }
                     self.leave_tries(b, 0)?;
                     b.line("return;".into());

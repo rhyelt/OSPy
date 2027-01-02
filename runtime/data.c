@@ -79,7 +79,7 @@ _Bool py_eq(u64 a, u64 b, const Desc *d) {
         for (i64 i = 0; i < x->len; i++) if (py_find_hashed((List *)y, x->items[i], d->a) < 0) return 0;
         return 1;
     }
-    case D_LIST: {
+    case D_LIST: case D_STAR: {
         const List *x = (const List *)a, *y = (const List *)b;
         if (x->len != y->len) return 0;
         for (i64 i = 0; i < x->len; i++) if (!py_eq(x->items[i], y->items[i], d->a)) return 0;
@@ -93,6 +93,10 @@ _Bool py_eq(u64 a, u64 b, const Desc *d) {
                 !py_eq(x->vals.items[i], py_dict_get_or(y, x->keys.items[i], 0, d->a), d->b)) return 0;
         return 1;
     }
+    case D_OBJ: {
+        const Desc *own = a && b ? *(const Desc *const *)a : 0;
+        return own && own->eq ? own->eq((void *)a, (void *)b) : a == b;
+    }
     default: return a == b;
     }
 }
@@ -102,7 +106,12 @@ int py_order(u64 a, u64 b, const Desc *d) {
         return py_order(held(a, d), held(b, d), d->a);
     }
     if (d->kind == D_STR) return py_str_cmp((const Str *)a, (const Str *)b);
-    if (d->kind == D_TUPLE || d->kind == D_LIST) {
+    if (d->kind == D_OBJ) {
+        const Desc *own = a && b ? *(const Desc *const *)a : 0;
+        if (!own || !own->lt) py_fail("TypeError", "these objects need __lt__ to be ordered", "?", 0);
+        return own->lt((void *)a, (void *)b) ? -1 : own->lt((void *)b, (void *)a);
+    }
+    if (d->kind == D_TUPLE || d->kind == D_LIST || d->kind == D_STAR) {
         const List *x = (const List *)a, *y = (const List *)b;
         for (i64 i = 0; i < x->len && i < y->len; i++) {
             int c = py_order(x->items[i], y->items[i], d->kind == D_TUPLE ? d->items[i] : d->a);
@@ -139,10 +148,17 @@ static u64 hash(u64 v, const Desc *d) {
         for (int i = 0; i < d->n; i++) h = mix(h ^ hash(t->items[i], d->items[i]));
         return h;
     }
-    case D_LIST: case D_DICT: case D_SET: return 0;
+    case D_LIST: case D_STAR: case D_DICT: case D_SET: return 0;
+    case D_OBJ: {
+        const Desc *own = v ? *(const Desc *const *)v : 0;
+        if (own && own->hash) return mix(own->hash((void *)v));
+        return own && own->eq ? 0 : mix(v);
+    }
     default: return mix(v);
     }
 }
+/* What `hash()` gives; equal values give equal numbers. */
+i64 py_hash(u64 v, const Desc *d) { return d->kind == D_INT || d->kind == D_BOOL ? (i64)v : (i64)hash(v, d); }
 static void put(List *l, i64 item, const Desc *d) {
     u64 at = hash(l->items[item], d) & (l->slots - 1);
     while (l->index[at]) at = (at + 1) & (l->slots - 1);
@@ -292,7 +308,7 @@ const Str *py_show(u64 v, const Desc *d, const char *file, int line) {
 }
 /* type(value).__name__, or with `full` what print(type(value)) shows. */
 const Str *py_type(u64 v, const Desc *d, int full, const char *file, int line) {
-    static const char *const names[] = {"int", "float", "bool", "str", "list", "dict", "", "NoneType", "tuple", "set", "function"};
+    static const char *const names[] = {"int", "float", "bool", "str", "list", "dict", "", "NoneType", "tuple", "set", "function", "", "tuple"};
     if (d->kind == D_OPT && v) return py_type(held(v, d), d->a, full, file, line);
     int own = d->kind == D_OBJ && v;
     if (own) d = *(const Desc *const *)v;
@@ -311,12 +327,12 @@ const Str *py_repr(u64 v, const Desc *d, const char *file, int line) {
     case D_NONE: return text("None", file, line);
     case D_OPT: return v ? py_repr(held(v, d), d->a, file, line) : text("None", file, line);
     case D_FUNC: return text("<function>", file, line);
-    case D_TUPLE: {
+    case D_TUPLE: case D_STAR: {
         const List *t = (const List *)v;
         const Str *r = text("(", file, line);
         for (i64 i = 0; i < t->len; i++) {
             if (i) r = py_concat(r, text(", ", file, line), file, line);
-            r = py_concat(r, py_show(t->items[i], d->items[i], file, line), file, line);
+            r = py_concat(r, py_show(t->items[i], d->kind == D_TUPLE ? d->items[i] : d->a, file, line), file, line);
         }
         return py_concat(r, text(t->len == 1 ? ",)" : ")", file, line), file, line);
     }

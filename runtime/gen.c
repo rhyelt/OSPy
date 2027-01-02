@@ -9,9 +9,9 @@ struct Gen {
     ExcState exc, caller;
     void (*body)(Gen *);
     int state; /* NEW, PAUSED, RUNNING or DONE */
-    u64 value;
+    u64 value, sent, result;
     u64 *args;
-    _Bool failed;
+    _Bool failed, returned;
     u8 stack[STACK] __attribute__((aligned(16)));
 };
 enum { NEW, PAUSED, RUNNING, DONE };
@@ -26,6 +26,14 @@ Gen *py_gen(void (*body)(Gen *), int args, const char *file, int line) {
 }
 u64 *py_gen_args(Gen *g) { return g->args; }
 u64 py_gen_value(const Gen *g) { return g->value; }
+u64 py_gen_sent(const Gen *g) { return g->sent; }
+u64 py_gen_result(const Gen *g) { return g->result; }
+void py_gen_return(Gen *g, u64 value) { g->result = value; g->returned = 1; }
+_Bool py_gen_returned(Gen *g) {
+    _Bool fresh = g->returned;
+    g->returned = 0;
+    return fresh;
+}
 
 /* The bottom frame of a generator's stack. An exception that gets this far is
    carried back to the caller. */
@@ -43,7 +51,7 @@ static void enter(void) {
 }
 
 /* Runs to the next `yield`. 0 when there are no more values. */
-_Bool py_next(Gen *g, const char *file, int line) {
+static _Bool resume(Gen *g, const char *file, int line) {
     if (g->state == DONE) return 0;
     if (g->state == RUNNING) py_fail("ValueError", "generator already executing", file, line);
     g->caller = py_state;
@@ -65,6 +73,16 @@ _Bool py_next(Gen *g, const char *file, int line) {
         py_throw(raised);
     }
     return g->state != DONE;
+}
+_Bool py_next(Gen *g, const char *file, int line) {
+    g->sent = 0;
+    return resume(g, file, line);
+}
+/* The same, and the `yield` it is waiting at is `sent`. */
+_Bool py_send(Gen *g, u64 sent, const char *file, int line) {
+    if (g->state == NEW && sent) py_fail("TypeError", "can't send non-None value to a just-started generator", file, line);
+    g->sent = sent;
+    return resume(g, file, line);
 }
 
 void py_yield(Gen *g, u64 value) {

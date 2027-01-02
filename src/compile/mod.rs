@@ -10,6 +10,7 @@ mod assign;
 mod builtins;
 mod calls;
 mod declare;
+mod decorators;
 mod expr;
 mod format;
 mod functions;
@@ -55,8 +56,10 @@ struct Func {
     ret: Ty,
     /// For the last parameters, the hidden global holding each default value.
     defaults: Vec<(String, Ty)>,
-    /// The last parameter is `*args`: a list of the extra arguments.
+    /// There is a `*args` parameter, a list of the extra arguments, after the plain ones.
     star: bool,
+    /// The last parameter is `**kwargs`: a dict of the other keyword arguments.
+    kw: bool,
 }
 
 struct Class {
@@ -114,6 +117,11 @@ struct Compiler<'a> {
     /// Where each line of each module begins.
     line_starts: Vec<Vec<usize>>,
     method_class: HashMap<String, usize>,
+    /// Inherited classmethods: the class, the file and name of the class that
+    /// has it, the method and the C name of this class's compiling of it.
+    borrowed: Vec<(usize, usize, String, ast::StmtFunctionDef, String)>,
+    /// Class variables a subclass has only because it sets them.
+    inherited: HashSet<(usize, String)>,
     /// Numbers the functions that have no name of their own in C.
     anon: usize,
 }
@@ -151,8 +159,8 @@ struct Body {
     captured: Vec<String>,
     /// How many defaults come before those cells.
     ndefaults: usize,
-    /// In a generator, the type of the values it yields.
-    yields: Option<Ty>,
+    /// In a generator, the types of what it yields, is sent and returns.
+    yields: Option<(Ty, Ty, Ty)>,
 }
 
 #[derive(Clone)]
@@ -197,6 +205,10 @@ fn dotted(e: &Expr) -> Option<String> {
         _ => None,
     }
 }
+
+/// The methods with two underscores that something here calls.
+const SPECIAL: &str = "__init__ __str__ __repr__ __eq__ __lt__ __le__ __gt__ __ge__ __add__ __sub__ __mul__ __truediv__ \
+__floordiv__ __mod__ __pow__ __neg__ __len__ __bool__ __getitem__ __setitem__ __contains__ __hash__ __iter__ __next__ __radd__ __rsub__ __rmul__ __rtruediv__ __rfloordiv__ __rmod__ __rpow__";
 
 /// C name of a method. The class name's length keeps every pair distinct.
 fn method(m: usize, class: &str, name: &str) -> String {
@@ -303,6 +315,11 @@ impl<'a> Compiler<'a> {
                                 let cname = method(m, c.name.as_str(), f.name.as_str());
                                 self.set_defaults(&mut top, &cname, f)?;
                                 code.push_str(&self.function(m, cname, f)?);
+                                let copies: Vec<String> = self.borrowed.iter().filter(|x| x.1 == m && x.2 == c.name.as_str() && x.3.name == f.name).map(|x| x.4.clone()).collect();
+                                for copy in copies {
+                                    self.set_defaults(&mut top, &copy, f)?;
+                                    code.push_str(&self.function(m, copy, f)?);
+                                }
                             }
                         }
                     }
@@ -376,6 +393,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn desc(&mut self, ty: Ty) -> String {
         let (mut a, mut b, mut name, mut to_str, mut items) = (None, None, None, None, Vec::new());
         let mut to_repr = None;
+        let mut hooks = String::new();
         let (kind, id) = match self.t.kind(ty) {
             K::Float => ("D_FLOAT", "d_FLOAT".to_string()),
             K::Bool => ("D_BOOL", "d_BOOL".into()),
@@ -387,12 +405,13 @@ impl<'a> Compiler<'a> {
                 a = Some(e);
                 ("D_OPT", id)
             }
-            K::Func(_) | K::Gen(_) => ("D_FUNC", "d_FUNC".into()),
+            K::Func(_) | K::Gen(..) => ("D_FUNC", "d_FUNC".into()),
             K::List(e) => {
+                let (kind, tag) = if self.t.starred.contains(&self.t.find(ty)) { ("D_STAR", "A") } else { ("D_LIST", "L") };
                 let e = self.desc(e);
-                let id = format!("d_L{e}");
+                let id = format!("d_{tag}{e}");
                 a = Some(e);
-                ("D_LIST", id)
+                (kind, id)
             }
             K::Set(e) => {
                 let e = self.desc(e);
@@ -414,6 +433,9 @@ impl<'a> Compiler<'a> {
                 to_repr = self.find_method(c, "__repr__");
                 to_str = self.find_method(c, "__str__").or_else(|| to_repr.clone());
                 name = Some(self.classes[c].name.clone());
+                for (method, kind) in [("__eq__", "_Bool (*)(void *, void *)"), ("__lt__", "_Bool (*)(void *, void *)"), ("__bool__", "_Bool (*)(void *)"), ("__len__", "i64 (*)(void *)"), ("__hash__", "i64 (*)(void *)")] {
+                    hooks += &self.find_method(c, method).map_or(", 0".into(), |f| format!(", ({kind}){f}"));
+                }
                 ("D_OBJ", format!("d_c{c}"))
             }
             _ => ("D_INT", "d_INT".into()),
@@ -429,7 +451,7 @@ impl<'a> Compiler<'a> {
                 let refs: Vec<String> = items.iter().map(|d| format!("&{d}")).collect();
                 (format!("static const Desc *const items_{id}[] = {{{}}};\n", refs.join(", ")), format!("items_{id}, {}", items.len()))
             };
-            let body = format!("{list}const Desc {id} = {{{kind}, {}, {}, {name}, {cast}, {count}, {show}}};\n", r(&a), r(&b));
+            let body = format!("{list}const Desc {id} = {{{kind}, {}, {}, {name}, {cast}, {count}, {show}{hooks}}};\n", r(&a), r(&b));
             self.descs.insert(id.clone(), body);
         }
         id
@@ -565,8 +587,9 @@ impl<'a> Compiler<'a> {
     pub(super) fn truth(&self, v: &Val) -> String {
         match self.t.kind(v.ty) {
             K::Str | K::List(_) | K::Set(_) | K::Tuple(_) => format!("(({})->len != 0)", v.c),
-            K::Dict(..) => format!("(({})->keys.len != 0)", v.c),
+            K::Dict(..) | K::View(..) => format!("(({})->keys.len != 0)", v.c),
             K::None => "0".into(),
+            K::Class(c) if self.has_method(c, &["__bool__", "__len__"]) => format!("py_true({})", v.c),
             K::Class(_) => format!("(({}) != 0)", v.c),
             K::Opt(inner) => {
                 let held = match self.t.kind(inner) {
@@ -576,7 +599,7 @@ impl<'a> Compiler<'a> {
                 };
                 format!("(({}) != 0 && {held})", v.c)
             }
-            K::File | K::Func(_) | K::Gen(_) => "1".into(),
+            K::File | K::Func(_) | K::Gen(..) => "1".into(),
             _ => format!("(({}) != 0)", v.c),
         }
     }
@@ -620,6 +643,14 @@ impl<'a> Compiler<'a> {
         match self.kind(b, node, v.ty)? {
             K::Str | K::Var => Ok(val(v.c, STR)),
             K::File => Err(self.err(b.m, node, "TypeError", "cannot turn a file into text")),
+            K::View(_, _, which) => {
+                let place_of = Expr::Constant(ast::ExprConstant { range: node.range(), value: ast::Constant::None, kind: None });
+                let list = self.collect(b, &place_of, v)?;
+                let text = self.to_str(b, node, list)?;
+                let open = self.string(b, node, &format!("dict_{}(", VIEWS[which as usize]))?;
+                let close = self.string(b, node, ")")?;
+                Ok(self.value(b, STR, format!("py_cat((const Str *const[]){{{}, {}, {}}}, 3, {place})", open.c, text.c, close.c)))
+            }
             _ => {
                 let d = self.desc(v.ty);
                 let slot = self.slot(&v);
@@ -680,7 +711,7 @@ pub fn compile(p: &Project) -> Result<Output> {
         descs: BTreeMap::new(),
         thunks: Vec::new(),
         defaults: BTreeMap::new(),
-        method_class: HashMap::new(),
+        method_class: HashMap::new(), inherited: HashSet::new(), borrowed: Vec::new(),
         line_starts: p.modules.iter().map(|m| std::iter::once(0).chain(m.src.match_indices('\n').map(|(i, _)| i + 1)).collect()).collect(),
         anon: 0,
     };

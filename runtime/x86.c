@@ -61,6 +61,45 @@ static void blank_picture(void) {
     __builtin_memset(shown, 0, sizeof shown);
 }
 
+static const u32 *memory_map;
+
+/* The memory after the kernel that nothing else is in: the first stretch with room for
+   `*bytes`, else the largest. What GRUB put there (its notes, and the installer's disk image)
+   is stepped over. */
+u8 *hw_heap(u64 *bytes) {
+    extern u32 py_boot_info;
+    extern u8 _image_end[];
+    const u8 *info = (const u8 *)(__UINTPTR_TYPE__)py_boot_info;
+    u64 at = ((__UINTPTR_TYPE__)_image_end + 4095) & ~4095ULL, want = *bytes, best = 0, most = 0;
+    while (most < want) {
+        u64 end = 0, next = 0xFFFFFFFF;
+        for (u32 i = 16; memory_map && i + memory_map[2] <= memory_map[1]; i += memory_map[2]) {
+            const u32 *e = memory_map + i / 4; /* base, length, kind */
+            u64 base = e[0] | (u64)e[1] << 32, top = base + (e[2] | (u64)e[3] << 32);
+            if (e[4] != 1) continue;
+            if (base <= at && at < top) end = top < 0xFFFFFFFF ? top : 0xFFFFFFFF;
+            else if (base > at && base < next) next = base;
+        }
+        u64 from = end, to = end;
+        if (end) { /* the lowest thing in the way */
+            u64 start = (__UINTPTR_TYPE__)info, stop = start + *(const u32 *)info;
+            if (stop > at && start < from) from = start, to = stop;
+            for (u32 i = 8; i + 8 <= *(const u32 *)info;) {
+                const u32 *tag = (const u32 *)(info + i);
+                if (!tag[0]) break;
+                if (tag[0] == 3 && tag[3] > at && tag[2] < from) from = tag[2], to = tag[3];
+                i += (tag[1] + 7) & ~7u;
+            }
+        } else if (next != 0xFFFFFFFF) to = next;
+        else break;
+        if (from > at && from - at > most) best = at, most = from - at;
+        at = (to + 4095) & ~4095ULL;
+    }
+    if (most < 1 << 20) hw_halt();
+    *bytes = most < want ? most : want;
+    return (u8 *)(__UINTPTR_TYPE__)best;
+}
+
 /* GRUB says what kind of screen it set up. */
 static void find_screen(void) {
     extern u32 py_boot_info;
@@ -81,6 +120,7 @@ static void find_screen(void) {
             for (const char *c = (const char *)(tag + 2); *c; c++)
                 if (c[0] == 'n' && c[1] == 'o' && c[2] == 'u' && c[3] == 's' && c[4] == 'b') usb_off = 1;
         }
+        if (tag[0] == 6) memory_map = tag;
         if (tag[0] == 3 && !py_volume) py_volume = tag[2], py_volume_end = tag[3];
         if (tag[0] == 11 || tag[0] == 12) py_uefi = 1; /* the firmware's table */
         if (tag[0] == 12) py_efi_system = tag[2] | (u64)tag[3] << 32;

@@ -6,8 +6,22 @@ impl<'a> Compiler<'a> {
     pub(super) fn builtin(&mut self, b: &mut Body, e: &Expr, c: &ast::ExprCall, name: &str) -> Result<Val> {
         let m = b.m;
         let place = self.place(m, e);
+        // `max(*values)` is the largest of them, like `max(values)`.
+        if matches!(name, "min" | "max") {
+            if let [Expr::Starred(star)] = &c.args[..] {
+                let mut plain = c.clone();
+                plain.args = vec![(*star.value).clone()];
+                return self.builtin(b, e, &plain, name);
+            }
+        }
         if name == "print" {
-            let args = self.raw_args(b, c)?;
+            let mut args = Vec::new();
+            for node in &c.args {
+                args.push(match node {
+                    Expr::Starred(star) => (self.expr(b, &star.value)?, Some(&*star.value)),
+                    _ => (self.raw(b, node)?, None),
+                });
+            }
             let (mut sep, mut end) = (None, None);
             for k in &c.keywords {
                 let v = self.raw(b, &k.value)?;
@@ -18,15 +32,27 @@ impl<'a> Compiler<'a> {
                     _ => return Err(self.err(m, e, "TypeError", "print() accepts only `sep` and `end`")),
                 }
             }
-            for (i, v) in args.into_iter().enumerate() {
-                if i > 0 {
-                    match &sep {
-                        Some(s) => b.line(format!("con_write(({s})->data, ({s})->len);")),
-                        None => b.line("con_putc(' ');".into()),
+            let between = match &sep {
+                Some(s) => format!("con_write(({s})->data, ({s})->len);"),
+                None => "con_putc(' ');".into(),
+            };
+            // After a `*`, whether anything came before is only known when running.
+            let some = self.value(b, BOOL, "0".into()).c;
+            for (v, spread) in args {
+                let v = match spread {
+                    Some(from) => {
+                        let i = b.temp();
+                        Some(self.over(b, from, v.clone(), &i)?)
                     }
+                    None => None,
                 }
-                let s = self.to_str(b, e, v)?;
+                .map_or((v, false), |item| (item, true));
+                b.line(format!("if ({some}) {{ {between} }} {some} = 1;"));
+                let s = self.to_str(b, e, v.0)?;
                 b.line(format!("if ({0}) con_write(({0})->data, ({0})->len);", s.c));
+                if v.1 {
+                    b.line("}".into());
+                }
             }
             match end {
                 Some(s) => b.line(format!("con_write(({s})->data, ({s})->len);")),
@@ -147,10 +173,27 @@ impl<'a> Compiler<'a> {
             return Ok(self.value(b, BOOL, tests.join(" || ")));
         }
 
+        // `any(.. for ..)` and `all(.. for ..)` stop at the first item that settles them.
+        if matches!(name, "any" | "all") && c.args.len() == 1 {
+            if let Expr::GeneratorExp(g) = &c.args[0] {
+                let all = name == "all";
+                let found = self.value(b, BOOL, if all { "1" } else { "0" }.to_string());
+                let done = b.temp();
+                self.comprehension(b, &g.generators, &mut |me, b| {
+                    let truth = me.condition(b, &g.elt)?;
+                    let stop = if all { format!("!{truth}") } else { truth };
+                    b.line(format!("if ({stop}) {{ {} = {}; goto {done}; }}", found.c, !all as u8));
+                    Ok(())
+                })?;
+                b.line(format!("{done}:;"));
+                return Ok(found);
+            }
+        }
+
         let args = if matches!(name, "str" | "bool" | "repr" | "type") { self.raw_args(b, c)? } else { self.args(b, c)? };
         let (lo, hi) = match name {
             "divmod" | "pow" => (2, 2),
-            "any" | "all" | "reversed" | "hex" | "bin" | "oct" | "repr" | "type" => (1, 1),
+            "any" | "all" | "reversed" | "hex" | "bin" | "oct" | "repr" | "type" | "hash" => (1, 1),
             "tuple" => return Err(self.err(m, e, "TypeError", "write a tuple as (a, b); tuple() is not supported")),
             "input" => (0, 1),
             "open" | "round" => (1, 2),
@@ -166,14 +209,27 @@ impl<'a> Compiler<'a> {
         }
         let first = args.first().cloned().unwrap_or_else(|| val("0", NONE));
         match name {
+            "hash" => {
+                if let Some(given) = self.special(b, e, &first, "__hash__", &[])? {
+                    return Ok(given);
+                }
+                let d = self.desc(first.ty);
+                let slot = self.slot(&first);
+                Ok(self.value(b, INT, format!("py_hash({slot}, &{d})")))
+            }
             "divmod" => {
                 let q = self.binop(b, e, ast::Operator::FloorDiv, first.clone(), args[1].clone())?;
                 let r = self.binop(b, e, ast::Operator::Mod, first, args[1].clone())?;
                 Ok(self.pair(b, e, vec![q, r]))
             }
             "next" => {
-                let elem = match self.kind(b, e, first.ty)? {
-                    K::Gen(x) => x,
+                if let K::Class(_) = self.kind(b, e, first.ty)? {
+                    if let Some(item) = self.special(b, e, &first, "__next__", &[])? {
+                        return Ok(item);
+                    }
+                }
+                let (elem, back) = match self.kind(b, e, first.ty)? {
+                    K::Gen(x, _, r) => (x, r),
                     K::Var => return Ok(self.later(b, e)),
                     _ => return Err(self.err(m, e, "TypeError", "next() needs a generator")),
                 };
@@ -185,7 +241,9 @@ impl<'a> Compiler<'a> {
                 let item = self.value(b, elem, fallback.clone().unwrap_or_else(|| "0".into()));
                 b.line(format!("if (py_next({}, {place})) {} = {raw};", first.c, item.c));
                 if fallback.is_none() {
-                    b.line(format!("else py_fail(\"StopIteration\", \"\", {place});"));
+                    b.line("else {".into());
+                    self.stop(b, e, &first.c, back)?;
+                    b.line("}".into());
                 }
                 Ok(item)
             }
@@ -210,27 +268,24 @@ impl<'a> Compiler<'a> {
                 let base = self.coerce(b, e, args[1].clone(), INT)?;
                 Ok(self.value(b, INT, format!("py_int_base({}, {}, {place})", first.c, base.c)))
             }
-            "any" | "all" | "reversed" => {
-                let list = self.collect(b, &c.args[0], first)?;
-                let elem = match self.kind(b, e, list.ty)? {
-                    K::List(x) => x,
-                    K::Var => return Ok(self.later(b, e)),
-                    _ => return Err(self.err(m, e, "TypeError", format!("{name}() needs something to loop over"))),
-                };
-                if name == "reversed" {
-                    return Ok(self.value(b, list.ty, format!("py_list_step({}, 0, 0, -1, 0, {place})", list.c)));
-                }
+            "any" | "all" => {
                 let all = name == "all";
                 let found = self.value(b, BOOL, if all { "1" } else { "0" }.to_string());
-                let i = self.value(b, INT, "0".to_string());
-                b.line(format!("for (; {0} < ({1})->len; {0}++) {{", i.c, list.c));
-                let raw = self.unslot(&format!("({})->items[{}]", list.c, i.c), elem);
-                let item = self.value(b, elem, raw);
+                let i = b.temp();
+                let item = self.over(b, &c.args[0], first, &i)?;
                 let truth = self.truth(&item);
                 let stop = if all { format!("!{truth}") } else { truth };
                 b.line(format!("if ({stop}) {{ {} = {}; break; }}", found.c, !all as u8));
                 b.line("}".to_string());
                 Ok(found)
+            }
+            "reversed" => {
+                let list = self.collect(b, &c.args[0], first)?;
+                match self.kind(b, e, list.ty)? {
+                    K::List(_) => Ok(self.value(b, list.ty, format!("py_list_step({}, 0, 0, -1, 0, {place})", list.c))),
+                    K::Var => Ok(self.later(b, e)),
+                    _ => Err(self.err(m, e, "TypeError", "reversed() needs something to loop over")),
+                }
             }
             "input" => {
                 self.uses.insert("input");
@@ -259,7 +314,8 @@ impl<'a> Compiler<'a> {
             }
             "len" => Ok(match self.kind(b, e, first.ty)? {
                 K::Str | K::List(_) | K::Set(_) | K::Tuple(_) => self.value(b, INT, format!("({})->len", first.c)),
-                K::Dict(..) => self.value(b, INT, format!("({})->keys.len", first.c)),
+                K::Dict(..) | K::View(..) => self.value(b, INT, format!("({})->keys.len", first.c)),
+                K::Class(k) if self.has_method(k, &["__len__"]) => self.value(b, INT, format!("py_len({}, {place})", first.c)),
                 K::Var => val("0", INT),
                 _ => return Err(self.err(m, e, "TypeError", format!("{} has no len()", self.t.name(first.ty)))),
             }),
@@ -301,7 +357,7 @@ impl<'a> Compiler<'a> {
             "sum" | "min" | "max" if args.len() == 1 => {
                 // Over a dict these look at its keys, over a string at its characters.
                 let first = match self.kind(b, e, first.ty)? {
-                    K::Dict(..) | K::Str | K::Gen(_) => self.collect(b, &c.args[0], first)?,
+                    K::Dict(..) | K::View(..) | K::Str | K::Gen(..) | K::Class(_) => self.collect(b, &c.args[0], first)?,
                     _ => first,
                 };
                 let x = match self.kind(b, e, first.ty)? {
@@ -367,5 +423,21 @@ impl<'a> Compiler<'a> {
             b.line(format!("py_append({}, {slot}, {place});", tuple.c));
         }
         tuple
+    }
+
+    /// Raises StopIteration for the finished generator `gen`, which says what it
+    /// returned the first time.
+    pub(super) fn stop(&mut self, b: &mut Body, e: &Expr, gen: &str, back: Ty) -> Result<()> {
+        let place = self.place(b.m, e);
+        if !matches!(self.t.kind(back), K::Var | K::None) {
+            b.line(format!("if (py_gen_returned({gen})) {{"));
+            let raw = self.unslot(&format!("py_gen_result({gen})"), back);
+            let value = self.value(b, back, raw);
+            let text = self.to_str(b, e, value)?;
+            b.line(format!("py_raise(\"StopIteration\", {}, {place});", text.c));
+            b.line("}".into());
+        }
+        b.line(format!("py_fail(\"StopIteration\", \"\", {place});"));
+        Ok(())
     }
 }
